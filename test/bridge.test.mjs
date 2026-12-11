@@ -19,7 +19,7 @@ const qoderId = '28431e27-f6ff-4aaf-9a1e-b8093faea07e'
 const chat = 'oc_test'
 const owner = 'ou_test'
 
-function fixture(platform = process.platform) {
+function fixture(platform = process.platform, qoderResult = { session_id: qoderId, result: 'Q 后续结果' }) {
   const root = mkdtempSync(join(tmpdir(), 'feishu-agent-bridge-test-'))
   const store = openStore(join(root, 'bridge.sqlite'))
   const codexHome = join(root, 'codex')
@@ -60,7 +60,7 @@ function fixture(platform = process.platform) {
       const child = new EventEmitter()
       child.stdout = new PassThrough()
       queueMicrotask(() => {
-        child.stdout.end(JSON.stringify({session_id:qoderId,result:'Q 后续结果'}))
+        child.stdout.end(JSON.stringify(qoderResult))
         child.exitCode = 0
         child.emit('close',0)
       })
@@ -121,6 +121,48 @@ test('按会话静默独立，保留旧通知路由', async () => {
   await bridge.onReply(event('om_on','开启推送','om_croot'))
   assert.equal(store.one("SELECT suppressed FROM notifications WHERE turn_id='work-c'").suppressed,1)
   store.db.close()
+})
+
+test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t) => {
+  const otherSessionId = 'c550abb4-9952-4833-a395-64519c048dbe'
+  const cases = [
+    {
+      name: '原会话模型请求被拒绝',
+      result: { session_id: qoderId, is_error: true, errors: ['FORBIDDEN'] },
+      expected: ['FORBIDDEN', 'CLI 返回会话 ID：`' + qoderId + '`'],
+    },
+    {
+      name: '返回其他会话',
+      result: { session_id: otherSessionId, result: '这个结果来自其他会话' },
+      expected: ['会话 ID 与目标不一致', 'CLI 返回会话 ID：`' + otherSessionId + '`'],
+    },
+    {
+      name: '失败结果缺少有效 ID',
+      result: { session_id: 'invalid id', is_error: true, errors: 'unexpected error format' },
+      expected: ['CLI 未返回有效的会话 ID'],
+    },
+  ]
+  for (const { name, result, expected } of cases) {
+    await t.test(name, async () => {
+      const { bridge, store, enqueue, calls, event } = fixture('win32', result)
+      try {
+        enqueue('UserPromptSubmit')
+        enqueue('Stop', 'Q 首次回复')
+        await bridge.tick()
+        store.sql('UPDATE notifications SET message_id=?, chat_id=? WHERE thread_id=?', 'om_qroot', chat, 'qoder:' + qoderId)
+        await bridge.onReply(event('om_qreply', '续办测试', 'om_qroot'))
+        const reply = calls.lark.find((args) => args.includes('+messages-reply'))
+        assert.equal(reply[reply.indexOf('--message-id') + 1], 'om_qreply')
+        const body = JSON.parse(reply[reply.indexOf('--content') + 1]).zh_cn.content[0][0].text
+        assert.ok(body.includes('原会话 ID：`' + qoderId + '`'), body)
+        for (const text of expected) assert.ok(body.includes(text), body)
+        assert.equal(store.one('SELECT status FROM replies WHERE message_id=?', 'om_qreply').status, 'qoder_failed')
+        assert.equal(store.one('SELECT COUNT(*) AS n FROM notifications WHERE reply_to=?','om_qreply').n, 0)
+      } finally {
+        store.db.close()
+      }
+    })
+  }
 })
 
 test('Windows 工具不接受交给 shell 解释的脚本入口', () => {

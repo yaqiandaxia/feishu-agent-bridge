@@ -169,8 +169,22 @@ export function createQoderAdapter({ qoder, qoderHome, platform, store, publish,
         finish(true)
       } else if (!valid || typeof result.result !== 'string') {
         update('qoder_failed')
-        const forbidden = result?.errors?.some((error) => typeof error === 'string' && error.includes('FORBIDDEN'))
-        await respond(forbidden ? 'Qoder 拒绝了模型请求，请检查登录状态和模型使用额度。' : 'Qoder 续办未完成，请在原会话查看状态。')
+        const returnedId = typeof result?.session_id === 'string' && matches('qoder:' + result.session_id)
+          ? result.session_id : null
+        const reasons = []
+        if (returnedId && returnedId !== session.session_id) {
+          reasons.push('Qoder 返回的会话 ID 与目标不一致。')
+        }
+        if (Array.isArray(result?.errors) &&
+            result.errors.some((error) => typeof error === 'string' && error.includes('FORBIDDEN'))) {
+          reasons.push('Qoder 拒绝了模型请求（FORBIDDEN），请检查 Qoder CLI 登录状态和模型使用权益。')
+        }
+        if (!reasons.length) reasons.push('Qoder 续办未完成，请在原会话查看状态。')
+        await respond([
+          ...reasons,
+          '原会话 ID：`' + session.session_id + '`',
+          returnedId ? 'CLI 返回会话 ID：`' + returnedId + '`' : 'CLI 未返回有效的会话 ID。',
+        ].join('\n\n'))
       } else {
         update('qoder_completed')
         storeQoderResult(session, session.thread_id + '/' + event.message_id, result.result, event.message_id)
