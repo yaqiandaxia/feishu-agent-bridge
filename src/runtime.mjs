@@ -87,7 +87,7 @@ function qoderDesktopApplication(app) {
       try {
         await writeFile(input, prompt, { flag: 'wx', mode: 0o600 })
         await writeFile(output, '', { flag: 'wx', mode: 0o600 })
-        await exec('/usr/bin/open', ['-W', '-n', '-g', '-a', app,
+        await exec('/usr/bin/open', ['-W', '-n', '-a', app,
           '--stdin', input, '--stdout', output, '--args', '--submit', sessionId],
         { timeout: 15000, maxBuffer: 4096 })
         return (await readFile(output, 'utf8')).trim()

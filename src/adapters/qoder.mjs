@@ -8,7 +8,7 @@ const matches = (value) => /^qoder:[a-zA-Z0-9_-]{8,128}$/.test(value)
 const parseReference = (value) => matches(value) ? value : null
 const title = (notice) => 'Qoder · ' + basename(notice.cwd)
 
-export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, platform, store, publish, setPushPreference, send }) {
+export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, platform, store, publish, setPushPreference, send, log }) {
   const { sql, one, all, db } = store
   db.exec(`
   CREATE TABLE IF NOT EXISTS qoder_sessions (
@@ -151,14 +151,19 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
     threadId, event.message_id, hashQoderPrompt(prompt), now).changes
     if (!inserted) {
       update('qoder_busy')
-      await respond('原 Qoder 桌面会话还有一条续办待确认，请等该轮结束。')
+      const prior = one('SELECT requested_at FROM qoder_desktop_deliveries WHERE thread_id = ?', threadId)
+      const seconds = Math.max(1, Math.ceil((prior.requested_at + desktopDeadline - now) / 1000))
+      await respond('上一条飞书回复尚未确认送达原 Qoder 会话。请在 ' + seconds + ' 秒后再试。')
       return
     }
     update('qoder_desktop_pending')
     let status = 'send_unconfirmed'
     try {
       status = await qoderDesktop.submit(session.session_id, prompt)
-    } catch {}
+    } catch (error) {
+      log('Qoder desktop app launch failed (' + (error.code ?? error.name) + ')')
+    }
+    if (status !== 'submitted') log('Qoder desktop helper: ' + (/^[a-z_]{1,40}$/.test(status) ? status : 'unknown_status'))
     const delivery = one('SELECT turn FROM qoder_desktop_deliveries WHERE message_id = ?', event.message_id)
     if (!delivery || delivery.turn || status === 'submitted') return
     const reasons = {
