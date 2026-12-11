@@ -71,6 +71,16 @@ func enabled(_ element: AXUIElement) -> Bool {
     value(element, kAXEnabledAttribute) as? Bool == true
 }
 
+func pressReturn(_ pid: pid_t, in editor: AXUIElement) -> Bool {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          value(editor, kAXFocusedAttribute) as? Bool == true,
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else { return false }
+    down.postToPid(pid)
+    up.postToPid(pid)
+    return true
+}
+
 func paste(_ prompt: String, _ pid: pid_t, into editor: AXUIElement) -> Bool {
     if value(editor, kAXFocusedAttribute) as? Bool != true {
         AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -196,7 +206,15 @@ while Date() < deadline {
               let verified = conversation(window, expected), let current = composer(verified), CFEqual(current, editor),
               text(current, kAXValueAttribute) == prompt else { finish("draft_unconfirmed") }
         if let send = sendButton(verified), enabled(send) {
-            finish(AXUIElementPerformAction(send, kAXPressAction as CFString) == .success ? "submitted" : "send_unconfirmed")
+            guard pressReturn(running.processIdentifier, in: current) else { finish("draft_unconfirmed") }
+            for _ in 0..<25 {
+                if let page = conversation(window, expected), let editor = composer(page),
+                   (text(editor, kAXValueAttribute) ?? "").isEmpty {
+                    finish("submitted")
+                }
+                usleep(60_000)
+            }
+            finish("send_unconfirmed")
         }
         usleep(40_000)
     }

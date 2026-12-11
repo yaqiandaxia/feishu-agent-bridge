@@ -50,7 +50,7 @@ Mac 安装完成后，为启用的 Agent 安装 Hook。Codex 单独执行 `node 
 ## 续办与中止的边界
 
 - Codex 通过本机 `codex queue` 投递。以原桌面对话消费队列为准。
-- macOS 的 Qoder 桌面续办使用 `qoder.replyMode: "desktop"`。执行 `sh scripts/build-macos-qoder-reply.sh`，将数据目录中的 `Qoder Feishu Desktop Reply.app` 加入 macOS「隐私与安全性 → 辅助功能」，再将 `qoder.desktopApp` 设为该 App 的绝对路径。桥接通过 macOS 打开已授权的 App。助手按会话 ID 选中已有的 Qoder 会话，找到唯一的输入框和发送按钮后提交，结果由原会话的 Hook 回到飞书。应用需运行，用户应先处理原会话中的草稿。
+- macOS 的 Qoder 桌面续办使用 `qoder.replyMode: "desktop"`。执行 `sh scripts/build-macos-qoder-reply.sh`，将数据目录中的 `Qoder Feishu Send.app` 加入 macOS「隐私与安全性 → 辅助功能」，再将 `qoder.desktopApp` 设为该 App 的绝对路径。桥接通过 macOS 打开已授权的 App。助手按会话 ID 选中已有的 Qoder 会话，核对输入框中的消息及发送状态后按回车。结果由原会话的 Hook 回到飞书。应用需运行，用户应先处理原会话中的草稿。
 - Qoder CLI 续办要求本机 CLI 可读取原会话历史且具备模型权限。选用桌面模式后，桌面助手无法投递时，飞书会收到相应原因。
 - Mac 的 Codex `停下` 使用本机停止助手。旧版迁移会复制助手；新装时按需运行 `sh scripts/build-macos-stop.sh`，并请用户在系统设置的「辅助功能」中授权。Windows 的 Codex 中止需要配置 `codex.appServerUrl` 指向实际运行原会话的本机 App Server；未配置时在原桌面端结束。Qoder 在 Mac 上可中止桥接启动的续办，Windows 上请在原客户端结束。只有确认目标轮次已中止，才报告成功。
 
