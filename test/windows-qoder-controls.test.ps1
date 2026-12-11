@@ -57,3 +57,48 @@ foreach ($case in $cases) {
   }
 }
 'Windows background control scenarios passed: ' + $cases.Count
+
+$other = [Guid]'e7189b2e-7529-4b65-98d5-bcb7c940dde1'
+function New-TaskLink([Guid]$Id) {
+  [PSCustomObject]@{ Id = $Id; Address = 'qoder-app://renderer/index.html#/chat/' + $Id }
+}
+$routes = @{ Active = $other; Cached = @($other, $session)
+  Links = @((New-TaskLink $other), (New-TaskLink $session)); Clicks = @() }
+function Get-SessionPage($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
+  if ($Id -eq $routes.Active) { return 'visible:' + $Id }
+  if ($IncludeOffscreen -and $Id -in $routes.Cached) { return 'cached:' + $Id }
+  return $null
+}
+function Find-TaskLinks($Window, [Guid]$Id) {
+  $routes.Links | Where-Object { $_.Id -eq $Id }
+}
+function Get-ControlValue($Element, [switch]$Editor) { return $Element.Address }
+function Get-InvokePattern($Link) {
+  $pattern = [PSCustomObject]@{ Link = $Link }
+  $pattern | Add-Member -MemberType ScriptMethod -Name Invoke -Value {
+    $routes.Clicks += $this.Link.Id
+    $routes.Active = $this.Link.Id
+  }
+  return $pattern
+}
+
+$current = @(Find-SessionTargets 'shared-window' $other)
+if ($current.Count -ne 1 -or $current[0].Link -or
+    (Open-SessionPage $current[0] $other) -cne ('visible:' + $other) -or $routes.Clicks.Count -ne 0) {
+  throw 'The current session should not be switched'
+}
+$target = @(Find-SessionTargets 'shared-window' $session)
+if ($target.Count -ne 1 -or $target[0].Link.Id -ne $session -or
+    (Open-SessionPage $target[0] $session) -cne ('visible:' + $session) -or
+    $routes.Clicks.Count -ne 1 -or $routes.Clicks[0] -ne $session) {
+  throw 'An inactive session should use its exact task link before sending'
+}
+$routes.Active = $other
+$staleTarget = @{ Window = 'shared-window'; Link = (New-TaskLink $other) }
+if ($null -ne (Open-SessionPage $staleTarget $session) -or $routes.Clicks.Count -ne 1) {
+  throw 'A stale link must not be invoked'
+}
+$routes.Links += New-TaskLink $session
+$duplicates = @(Find-SessionTargets 'shared-window' $session)
+if ($duplicates.Count -ne 2) { throw 'Duplicate target links must remain ambiguous' }
+'Windows same-window routing scenarios passed: 4'

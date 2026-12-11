@@ -43,20 +43,28 @@ function Get-SessionPage($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
   return $null
 }
 
+function Find-TaskLinks($Window, [Guid]$Id) {
+  # Use only existing links labelled as Qoder tasks, then check the document's exact route after navigation.
+  Find-Controls $Window ([Windows.Automation.ControlType]::Hyperlink) | Where-Object {
+    !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and
+    $_.Current.Name -match '^(?:任务|任務|Task).+nav\.chat$' -and
+    (Get-RouteSessionId (Get-ControlValue $_)) -eq $Id
+  }
+}
+
 function Find-SessionTargets($Windows, [Guid]$Id) {
-  $open = @($Windows | Where-Object { $null -ne (Get-SessionPage $_ $Id -IncludeOffscreen) })
+  $open = @($Windows | Where-Object { $null -ne (Get-SessionPage $_ $Id) })
   if ($open.Count -gt 0) {
     foreach ($window in $open) { @{ Window = $window; Link = $null } }
     return
   }
-  # Use only existing links labelled as Qoder tasks, then check the document's exact route after navigation.
-  foreach ($window in $Windows) {
-    Find-Controls $window ([Windows.Automation.ControlType]::Hyperlink) | Where-Object {
-      !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and
-      $_.Current.Name -match '^(?:任务|任務|Task).+nav\.chat$' -and
-      (Get-RouteSessionId (Get-ControlValue $_)) -eq $Id
-    } | ForEach-Object { @{ Window = $window; Link = $_ } }
-  }
+  $links = @(foreach ($window in $Windows) {
+    Find-TaskLinks $window $Id | ForEach-Object { @{ Window = $window; Link = $_ } }
+  })
+  if ($links.Count -gt 0) { return $links }
+  # A minimized window may expose its current page before it is restored.
+  $Windows | Where-Object { $null -ne (Get-SessionPage $_ $Id -IncludeOffscreen) } |
+    ForEach-Object { @{ Window = $_; Link = $null } }
 }
 
 function Get-TaskEditor($Page, [switch]$IncludeDisabled) {
@@ -132,9 +140,27 @@ function Get-EditableValuePattern($Editor) {
   return $null
 }
 
+function Open-SessionPage($Target, [Guid]$Id) {
+  $page = Get-SessionPage $Target.Window $Id
+  if ($null -ne $page) { return $page }
+  if ($Target.Link) {
+    $invoke = Get-InvokePattern $Target.Link
+    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id -or $null -eq $invoke) {
+      return $null
+    }
+    try { $invoke.Invoke() } catch { return $null }
+  }
+  $deadline = [DateTime]::UtcNow.AddSeconds(3)
+  while ($null -eq $page -and [DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 70
+    $page = Get-SessionPage $Target.Window $Id
+  }
+  return $page
+}
+
 function Confirm-DesktopSubmission($Window, [Guid]$Id) {
   for ($i = 0; $i -lt 24; $i++) {
-    $page = Get-SessionPage $Window $Id -IncludeOffscreen
+    $page = Get-SessionPage $Window $Id
     if ($null -eq $page) { return 'send_unconfirmed' }
     $editor = Get-TaskEditor $page -IncludeDisabled
     if ($null -ne $editor -and (Get-ControlValue $editor -Editor) -ceq '') { return 'submitted' }
@@ -145,7 +171,7 @@ function Confirm-DesktopSubmission($Window, [Guid]$Id) {
 
 function Submit-ThroughControls($Window, [Guid]$Id, [string]$Prompt) {
   # Use UI Automation actions bound to the verified window, without global keystrokes.
-  $page = Get-SessionPage $Window $Id -IncludeOffscreen
+  $page = Get-SessionPage $Window $Id
   if ($null -eq $page) { return 'session_unavailable' }
   $composer = Get-Composer $page
   if ($null -eq $composer) { return 'background_input_unavailable' }
@@ -159,7 +185,7 @@ function Submit-ThroughControls($Window, [Guid]$Id, [string]$Prompt) {
   try { $value.SetValue($Prompt) } catch { return 'draft_unconfirmed' }
   $expected = Normalize-Prompt $Prompt
   for ($i = 0; $i -lt 24; $i++) {
-    $page = Get-SessionPage $Window $Id -IncludeOffscreen
+    $page = Get-SessionPage $Window $Id
     if ($null -eq $page) { return 'draft_unconfirmed' }
     $draft = Get-Composer $page
     if ($null -ne $draft) {
@@ -194,19 +220,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   while (![QoderReplyNative]::IsForeground($Handle) -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 70
   }
-  if ($Target.Link) {
-    $invoke = Get-InvokePattern $Target.Link
-    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id -or $null -eq $invoke) {
-      return 'session_unavailable'
-    }
-    $invoke.Invoke()
-  }
-  $page = Get-SessionPage $Window $Id -IncludeOffscreen
-  $deadline = [DateTime]::UtcNow.AddSeconds(3)
-  while ($null -eq $page -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 70
-    $page = Get-SessionPage $Window $Id -IncludeOffscreen
-  }
+  $page = Open-SessionPage $Target $Id
   if ($null -eq $page) { return 'session_unavailable' }
   if (![QoderReplyNative]::IsForeground($Handle)) {
     return Submit-ThroughControls $Window $Id $Prompt
