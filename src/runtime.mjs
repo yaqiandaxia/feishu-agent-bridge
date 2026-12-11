@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSyn
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
@@ -87,10 +88,24 @@ function qoderDesktopApplication(app) {
       try {
         await writeFile(input, prompt, { flag: 'wx', mode: 0o600 })
         await writeFile(output, '', { flag: 'wx', mode: 0o600 })
-        await exec('/usr/bin/open', ['-W', '-n', '-a', app,
-          '--stdin', input, '--stdout', output, '--args', '--submit', sessionId],
-        { timeout: 15000, maxBuffer: 4096 })
-        return (await readFile(output, 'utf8')).trim()
+        let launchError
+        try {
+          await exec('/usr/bin/open', ['-n', '-a', app,
+            '--stdin', input, '--stdout', output, '--args', '--submit', sessionId],
+          { timeout: 5000, maxBuffer: 4096 })
+        } catch (error) {
+          launchError = error
+        }
+        // LaunchServices can report that a short-lived process has already exited.
+        // The helper's own status takes priority over the launcher exit code.
+        const deadline = Date.now() + (launchError ? 1500 : 15000)
+        do {
+          const receipt = await readFile(output, 'utf8')
+          if (receipt.endsWith('\n')) return receipt.trim()
+          await delay(100)
+        } while (Date.now() < deadline)
+        if (launchError) throw launchError
+        return 'send_unconfirmed'
       } finally {
         await rm(directory, { recursive: true, force: true })
       }
