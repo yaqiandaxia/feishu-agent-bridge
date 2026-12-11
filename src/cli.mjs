@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, realpathSync, writeFileSync } from 'node:fs
 import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { createBridge } from './bridge.mjs'
-import { createRuntime, createStateDirectory, loadConfig, stateDirectory } from './runtime.mjs'
+import { createRuntime, createStateDirectory, loadConfig, qoderUsesDesktop, stateDirectory } from './runtime.mjs'
 import { openStore } from './store.mjs'
 import { builtins } from './adapters/index.mjs'
 
@@ -52,8 +52,9 @@ async function main() {
   if (action === 'doctor') {
     let failures = 0
     for (const name of ['lark', ...startup]) {
-      if (name === 'qoder' && config.qoder?.replyMode === 'desktop') {
+      if (name === 'qoder' && qoderUsesDesktop(config, runtime.platform)) {
         console.log('Qoder 桌面续办 ' + (runtime.qoderDesktop ? '已配置，需在原会话验证' : '待配置桌面助手'))
+        if (runtime.platform === 'win32' && !runtime.qoderDesktop) failures++
         continue
       }
       try {

@@ -14,7 +14,7 @@
 
 1. 确认当前系统是原生 macOS 或 Windows，并从当前登录用户下执行。把仓库检出到长期保留的目录，后台任务和 Hook 会引用该目录。
 2. 检查现有配置、后台任务和数据目录。默认数据目录是 Mac 的 `~/.feishu-agent-bridge` 或 Windows 的 `%LOCALAPPDATA%\FeishuAgentBridge`。已有新版服务时，优先在它引用的检出目录更新代码，并复用已有配置和 SQLite。已有旧版 Mac 服务时按下文迁移。避免同时启动两个飞书接收进程。
-3. 运行 `node --version`、`lark-cli --version`，以及准备启用的 `codex --version`、`qoder --version` 或 `qodercli --version`。Node.js 要求 22.18 或更新版本。只补齐缺失的依赖和 Agent。Windows 优先安装原生 CLI，以便子进程直接调用可执行文件。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder 安装](https://docs.qoder.com/cli/installation)
+3. 运行 `node --version` 和 `lark-cli --version`。Node.js 要求 22.18 或更新版本。启用 Codex 时检查 `codex --version`。Windows 的 Qoder 续办使用已登录的 Qoder 桌面应用，后台任务使用系统的 Windows PowerShell。macOS 使用 Qoder CLI 模式时检查 `qoder --version` 或 `qodercli --version`。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder Windows 安装](https://docs.qoder.com/qoder/install-windows)
 
 ### 2. 配置飞书和桥接
 
@@ -32,6 +32,13 @@
 | Windows | 在 PowerShell 中执行 `.\scripts\install-windows.ps1`。每启用一个 Agent 就附上对应的 `-InstallCodexHooks` 或 `-InstallQoderHooks`。脚本会注册当前用户登录时启动的计划任务。 |
 | 已安装后升级 | 复用现有检出路径和数据目录。更新源码后，重启已有后台任务，检查新日志。新启用 Agent 时安装其 Hook。 |
 
+Windows 已安装的机器更新源码后，以同一个登录用户执行下面的命令重启后台任务。若安装时自定义了任务名称，使用实际名称。
+
+```powershell
+Stop-ScheduledTask -TaskName 'Feishu Agent Bridge'
+Start-ScheduledTask -TaskName 'Feishu Agent Bridge'
+```
+
 Mac 安装完成后，为启用的 Agent 安装 Hook。Codex 单独执行 `node scripts/install-agent-hooks.mjs codex`；两个 Agent 都启用时也可执行 `node scripts/install-agent-hooks.mjs all`。脚本保留已有 Hook，重复运行会复用相同入口。Codex 需要用户在桌面「设置 → Hooks」或 CLI 的 `/hooks` 中信任新增 Hook。等待用户授权后继续检查；授权前 Codex 可以从会话记录补收结果。Qoder 重新打开会话后，验证新 Hook 已加载。[Codex Hook 信任](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) · [Qoder Hooks](https://docs.qoder.com/cli/hooks)
 
 ### 4. 验收后交付
@@ -45,13 +52,14 @@ Mac 安装完成后，为启用的 Agent 安装 Hook。Codex 单独执行 `node 
 
 桥接识别到飞书 CLI 的标准 npm 启动器且原生二进制可执行时，直接运行其中的二进制，免去常驻的 Node.js 包装进程。找不到可用二进制时会沿用启动器。Windows 若检测到上次更新留下的 `.old` 文件，也会沿用启动器完成恢复。手动配置的命令优先。
 
-需要覆盖默认查找路径时，在**数据目录**的 `config.json` 中设置 `lark.command`、`codex.command` 和 `qoder.command`。每个命令是数组，首项是可执行文件，后续是固定参数。Windows 使用 `.exe`，或用 `node.exe` 加 CLI 的 JavaScript 入口。自定义会话目录时，通过 `codex.home` 或 `qoder.home` 指向实际数据目录。通过 `FEISHU_BRIDGE_HOME` 或 `--state <目录>` 指定非默认桥接数据目录时，后台任务和 Hook 使用同一个目录。
+需要覆盖默认查找路径时，在**数据目录**的 `config.json` 中设置 `lark.command` 或 `codex.command`。macOS 的 Qoder CLI 模式也可以设置 `qoder.command`。每个命令是数组，首项是可执行文件，后续是固定参数。Windows 的飞书和 Codex 命令使用 `.exe`，或用 `node.exe` 加 CLI 的 JavaScript 入口。自定义会话目录时，通过 `codex.home` 或 `qoder.home` 指向实际数据目录。通过 `FEISHU_BRIDGE_HOME` 或 `--state <目录>` 指定非默认桥接数据目录时，后台任务和 Hook 使用同一个目录。
 
 ## 续办与中止的边界
 
 - Codex 通过本机 `codex queue` 投递。以原桌面对话消费队列为准。
 - macOS 的 Qoder 桌面续办使用 `qoder.replyMode: "desktop"`。执行 `sh scripts/build-macos-qoder-reply.sh`，将数据目录中的 `Qoder Feishu Send.app` 加入 macOS「隐私与安全性 → 辅助功能」，再将 `qoder.desktopApp` 设为该 App 的绝对路径。桥接通过 macOS 打开已授权的 App。助手按会话 ID 选中已有的 Qoder 会话，核对输入框中的消息及发送状态后按回车。结果由原会话的 Hook 回到飞书。应用需运行，用户应先处理原会话中的草稿。
-- Qoder CLI 续办要求本机 CLI 可读取原会话历史且具备模型权限。选用桌面模式后，桌面助手无法投递时，飞书会收到相应原因。
+- Windows 固定使用 Qoder 桌面续办。保持 Qoder 桌面应用打开、当前 Windows 用户已登录且屏幕解锁。桥接按会话 ID 定位原任务，核对目标输入框为空、发送按钮已就绪后按回车，并从原会话 Hook 将结果回到飞书。当系统不允许切换焦点时，先把原 Qoder 会话切到前台。有草稿或找不到可核对的会话时，飞书会收到失败原因。可在仓库根目录执行 `.\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <原会话UUID>` 做只读定位检查。
+- macOS 的 Qoder CLI 模式要求本机 CLI 可读取原会话历史且具备模型权限。桌面助手无法投递时，飞书会收到相应原因。
 - Mac 的 Codex `停下` 使用本机停止助手。旧版迁移会复制助手；新装时按需运行 `sh scripts/build-macos-stop.sh`，并请用户在系统设置的「辅助功能」中授权。Windows 的 Codex 中止需要配置 `codex.appServerUrl` 指向实际运行原会话的本机 App Server；未配置时在原桌面端结束。Qoder 在 Mac 上可中止桥接启动的续办，Windows 上请在原客户端结束。只有确认目标轮次已中止，才报告成功。
 
 ## 新增 Agent

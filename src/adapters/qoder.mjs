@@ -3,6 +3,7 @@ import { basename, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { idempotencyKey, parse, readAt } from '../util.mjs'
 import { hashQoderPrompt } from '../hook-inbox.mjs'
+import { qoderUsesDesktop } from '../runtime.mjs'
 
 const matches = (value) => /^qoder:[a-zA-Z0-9_-]{8,128}$/.test(value)
 const parseReference = (value) => matches(value) ? value : null
@@ -26,7 +27,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
   `)
   const qoderRuns = new Map()
   const qoderProjects = join(qoderHome, 'projects')
-  const desktopMode = config?.qoder?.replyMode === 'desktop'
+  const desktopMode = qoderUsesDesktop(config, platform)
   const desktopDeadline = 2 * 60_000
 
   function qoderSession(threadId) {
@@ -168,6 +169,9 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
     if (!delivery || delivery.turn || status === 'submitted') return
     const reasons = {
       accessibility_unavailable: 'Qoder 桌面助手需要 macOS 辅助功能授权。',
+      interactive_desktop_unavailable: 'Windows 桌面处于锁屏或不可交互状态。请登录或解锁后重试。',
+      desktop_busy: 'Windows 桌面正在投递另一条回复，请稍后重试。',
+      clipboard_unavailable: 'Windows 剪贴板当前不可用，原会话草稿已保留。',
       desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
       session_unavailable: '桌面端未找到可核对的原会话。请在 Qoder 打开原会话。',
       focus_unavailable: 'Qoder 原窗口尚未取得桌面焦点。请将原会话窗口切到前台后再试。',
@@ -192,11 +196,6 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       if (!running) {
         update('qoder_stop_unavailable')
         await respond(session.active ? '该轮在原 Qoder 客户端运行，请在那里停止。' : '当前没有正在执行的飞书续办。')
-        return
-      }
-      if (platform === 'win32') {
-        update('qoder_stop_unavailable')
-        await respond('Windows 版 Qoder 续办暂未接入可验证的中止接口。')
         return
       }
       if (running.child.exitCode !== null || !running.child.kill('SIGINT')) {
@@ -239,7 +238,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       if (Buffer.byteLength(output) > 8 * 1024 * 1024) {
         oversized = true
         output = ''
-        if (platform !== 'win32') child.kill('SIGINT')
+        child.kill('SIGINT')
       }
     })
     let finish

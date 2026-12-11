@@ -8,7 +8,7 @@ import test from 'node:test'
 import { createBridge } from '../src/bridge.mjs'
 import { openStore } from '../src/store.mjs'
 import { builtins } from '../src/adapters/index.mjs'
-import { command, resolveLarkCommand } from '../src/runtime.mjs'
+import { command, createRuntime, resolveLarkCommand } from '../src/runtime.mjs'
 import { interruptTurn } from '../src/adapters/codex-control.mjs'
 import { hookNormalizers, recordHook } from '../src/hook-inbox.mjs'
 import { installAgentHooks } from '../scripts/install-agent-hooks.mjs'
@@ -19,7 +19,7 @@ const qoderId = '28431e27-f6ff-4aaf-9a1e-b8093faea07e'
 const chat = 'oc_test'
 const owner = 'ou_test'
 
-function fixture(platform = process.platform, qoderResult = { session_id: qoderId, result: 'Q 后续结果' }, desktop) {
+function fixture(platform = 'darwin', qoderResult = { session_id: qoderId, result: 'Q 后续结果' }, desktop) {
   const root = mkdtempSync(join(tmpdir(), 'feishu-agent-bridge-test-'))
   const store = openStore(join(root, 'bridge.sqlite'))
   const codexHome = join(root, 'codex')
@@ -68,7 +68,8 @@ function fixture(platform = process.platform, qoderResult = { session_id: qoderI
     }},
   }
   const bridge = createBridge({
-    config:{owner,enableFrom:0,desktopCommandsFrom:0,pilot:{},pilotOnly:false,qoder:desktop&&{replyMode:'desktop'}},
+    config:{owner,enableFrom:0,desktopCommandsFrom:0,pilot:{},pilotOnly:false,
+      qoder:desktop&&{replyMode:desktop.mode??'desktop'}},
     runtime,store,factories:[...builtins.values()],log:()=>{},
   })
   const enqueue = (event,result=null,control=null) => store.sql(
@@ -144,7 +145,7 @@ test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t)
   ]
   for (const { name, result, expected } of cases) {
     await t.test(name, async () => {
-      const { bridge, store, enqueue, calls, event } = fixture('win32', result)
+      const { bridge, store, enqueue, calls, event } = fixture('darwin', result)
       try {
         enqueue('UserPromptSubmit')
         enqueue('Stop', 'Q 首次回复')
@@ -165,13 +166,13 @@ test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t)
   }
 })
 
-test('桌面续办按原会话的 Hook 绑定飞书回复，全程没有启动 Qoder CLI', async () => {
+test('Windows 桌面续办按原会话的 Hook 绑定飞书回复，忽略旧 CLI 模式', async () => {
   const submitted = []
   const command = { async submit(sessionId, prompt) {
     submitted.push({ sessionId, prompt })
     return 'submitted'
   } }
-  const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('darwin', undefined, { command })
+  const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('win32', undefined, { command, mode:'cli' })
   const hook = (input) => recordHook(store.db, 'qoder', hookNormalizers.get('qoder')({
     session_id:qoderId, cwd:qcwd, transcript_path:transcript, ...input,
   }))
@@ -202,8 +203,8 @@ test('桌面续办按原会话的 Hook 绑定飞书回复，全程没有启动 Q
   }
 })
 
-test('桌面助手未配置时拒绝续办，没有回退到 CLI', async () => {
-  const { bridge, store, enqueue, calls, event } = fixture('darwin', undefined, {})
+test('Windows 桌面助手不可用时拒绝续办，没有回退到 CLI', async () => {
+  const { bridge, store, enqueue, calls, event } = fixture('win32', undefined, { mode:'cli' })
   try {
     enqueue('Stop', '桌面首条回复')
     await bridge.tick()
@@ -219,6 +220,34 @@ test('桌面助手未配置时拒绝续办，没有回退到 CLI', async () => {
 test('Windows 工具不接受交给 shell 解释的脚本入口', () => {
   assert.throws(() => command(['codex.cmd'], 'win32'), /\.exe/)
   assert.doesNotThrow(() => command(['C:\\Program Files\\nodejs\\node.exe','C:\\tools\\run.js'],'win32'))
+})
+
+test('Windows 桌面助手使用 PowerShell 传入原会话 ID，串行处理私有输入', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-windows-host-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'System32', 'WindowsPowerShell', 'v1.0')
+  mkdirSync(dir, { recursive: true })
+  const prompt = '保留引号与换行：“确认”\n$(保持原文)'
+  writeFileSync(join(dir, 'powershell.exe'), [
+    '#!/usr/bin/env node',
+    'const assert = require("node:assert/strict")',
+    'const {readFileSync} = require("node:fs")',
+    'const [logo, profile, interactive, apartment, file, helper, action, mode, session, id] = process.argv.slice(2)',
+    'assert.deepEqual([logo,profile,interactive,apartment,file,action,mode,session,id],',
+    '  ["-NoLogo","-NoProfile","-NonInteractive","-STA","-File","-Action","Submit","-SessionId",' + JSON.stringify(qoderId) + '])',
+    'assert.ok(helper.endsWith("/platform/windows/qoder-reply.ps1"))',
+    'assert.equal(readFileSync(0,"utf8"), ' + JSON.stringify(prompt) + ')',
+    'console.log("submitted")',
+  ].join('\n'), { mode: 0o755 })
+  const runtime = createRuntime({ qoder: { replyMode: 'cli', command: ['legacy.cmd'] } }, root, {
+    platform: 'win32', env: { SystemRoot: root }, home: root,
+  })
+  assert.equal(runtime.qoder, null)
+  const first = runtime.qoderDesktop.submit(qoderId, prompt)
+  assert.equal(await runtime.qoderDesktop.submit(qoderId, 'second'), 'desktop_busy')
+  assert.equal(await first, 'submitted')
 })
 
 test('macOS 使用 npm 包中的可执行文件，必要时沿用启动器', { skip: process.platform === 'win32' }, (t) => {

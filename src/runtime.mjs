@@ -4,9 +4,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
+const windowsQoderHelper = fileURLToPath(new URL('../platform/windows/qoder-reply.ps1', import.meta.url))
 
 export function stateDirectory(env = process.env, platform = process.platform, home = homedir()) {
   return resolve(env.FEISHU_BRIDGE_HOME || (platform === 'win32'
@@ -113,6 +115,36 @@ function qoderDesktopApplication(app) {
   }
 }
 
+export function qoderUsesDesktop(config, platform) {
+  return platform === 'win32' || config?.qoder?.replyMode === 'desktop'
+}
+
+function windowsQoderDesktop(env) {
+  const systemRoot = env.SystemRoot || env.WINDIR
+  if (!systemRoot || !isAbsolute(systemRoot)) return null
+  const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  if (!existsSync(powershell) || !existsSync(windowsQoderHelper)) return null
+  let busy = false
+  return {
+    async submit(sessionId, prompt) {
+      if (busy) return 'desktop_busy'
+      busy = true
+      try {
+        return await new Promise((resolve, reject) => {
+          const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-File', windowsQoderHelper,
+            '-Action', 'Submit', '-SessionId', sessionId]
+          const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 20000, maxBuffer: 4096 },
+            (error, stdout) => error ? reject(error) : resolve(stdout.trim()))
+          child.stdin?.on('error', () => {})
+          child.stdin?.end(prompt, 'utf8')
+        })
+      } finally {
+        busy = false
+      }
+    },
+  }
+}
+
 export function createRuntime(config, state, options = {}) {
   const { platform = process.platform, home = homedir(), env = process.env } = options
   const windows = platform === 'win32'
@@ -122,16 +154,19 @@ export function createRuntime(config, state, options = {}) {
   const appCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
   const codex = config.codex?.command || [!windows && existsSync(appCodex) ? appCodex :
     searchPath(windows ? ['codex.exe'] : ['codex'], env) || (windows ? 'codex.exe' : 'codex')]
-  const installedQoder = join(home, '.local', 'bin', windows ? 'qodercli.exe' : 'qodercli')
-  const qoder = config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
-    searchPath(windows ? ['qodercli.exe', 'qoder.exe'] : ['qodercli', 'qoder'], env) || (windows ? 'qodercli.exe' : 'qoder')]
+  const installedQoder = join(home, '.local', 'bin', 'qodercli')
+  const desktopMode = qoderUsesDesktop(config, platform)
+  const qoder = desktopMode ? null : command(config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
+    searchPath(['qodercli', 'qoder'], env) || 'qoder'], platform)
+  const desktopApp = config.qoder?.desktopApp
+  const qoderDesktop = windows ? windowsQoderDesktop(env) :
+    platform === 'darwin' && typeof desktopApp === 'string' && isAbsolute(desktopApp)
+      ? qoderDesktopApplication(desktopApp) : null
   const bundledStop = join(state, 'Codex Feishu Stop.app', 'Contents', 'MacOS', 'stop-desktop')
   const desktopStop = config.codex?.stopCommand || (platform === 'darwin' && existsSync(bundledStop) ? [bundledStop] : null)
   return {
     platform, codexHome, qoderHome,
-    lark: command(lark, platform), codex: command(codex, platform), qoder: command(qoder, platform),
-    qoderDesktop: platform === 'darwin' && typeof config.qoder?.desktopApp === 'string' &&
-      isAbsolute(config.qoder.desktopApp) ? qoderDesktopApplication(config.qoder.desktopApp) : null,
+    lark: command(lark, platform), codex: command(codex, platform), qoder, qoderDesktop,
     desktopStop: desktopStop ? command(desktopStop, platform) : null,
   }
 }
