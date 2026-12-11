@@ -172,6 +172,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       interactive_desktop_unavailable: 'Windows 桌面处于锁屏或不可交互状态。请登录或解锁后重试。',
       desktop_busy: 'Windows 桌面正在投递另一条回复，请稍后重试。',
       clipboard_unavailable: 'Windows 剪贴板当前不可用，原会话草稿已保留。',
+      background_input_unavailable: '已核对原 Qoder 会话，但当前客户端未提供可用的后台输入控件。',
       desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
       session_unavailable: '桌面端未找到可核对的原会话。请在 Qoder 打开原会话。',
       focus_unavailable: 'Qoder 原窗口尚未取得桌面焦点。请将原会话窗口切到前台后再试。',

@@ -59,22 +59,36 @@ function Find-SessionTargets($Windows, [Guid]$Id) {
   }
 }
 
-function Get-Composer($Page) {
+function Get-TaskEditor($Page, [switch]$IncludeDisabled) {
   $editors = @(Find-Controls $Page ([Windows.Automation.ControlType]::Edit) |
-    Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen -and $_.Current.IsKeyboardFocusable -and
+    Where-Object { !$_.Current.IsOffscreen -and
+      ($IncludeDisabled -or ($_.Current.IsEnabled -and $_.Current.IsKeyboardFocusable)) -and
       ($_.Current.Name -in @('发送任务消息', '傳送任務訊息', 'Send task message') -or
        $_.Current.HelpText -in @('发送任务消息', '傳送任務訊息', 'Send task message')) })
+  if ($editors.Count -eq 1) { return $editors[0] }
+  return $null
+}
+
+function Get-Composer($Page) {
+  $editor = Get-TaskEditor $Page
   $buttons = @(Find-Controls $Page ([Windows.Automation.ControlType]::Button) |
     Where-Object { !$_.Current.IsOffscreen -and $_.Current.Name -in @('发送消息', '傳送訊息', 'Send message') })
-  if ($editors.Count -eq 1 -and $buttons.Count -eq 1) {
-    return @{ Editor = $editors[0]; Send = $buttons[0] }
+  if ($null -ne $editor -and $buttons.Count -eq 1) {
+    return @{ Editor = $editor; Send = $buttons[0] }
   }
   return $null
 }
 
 function Test-EditorFocus($Editor) {
   $focused = [Windows.Automation.AutomationElement]::FocusedElement
-  return $null -ne $focused -and ($focused.GetRuntimeId() -join ',') -ceq ($Editor.GetRuntimeId() -join ',')
+  $editorId = $Editor.GetRuntimeId() -join ','
+  $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+  for ($depth = 0; $null -ne $focused -and $depth -lt 8; $depth++) {
+    if ($focused.Current.ProcessId -ne $Editor.Current.ProcessId) { return $false }
+    if (($focused.GetRuntimeId() -join ',') -ceq $editorId) { return $true }
+    $focused = $walker.GetParent($focused)
+  }
+  return $false
 }
 
 function Normalize-Prompt([string]$Text) {
@@ -101,45 +115,111 @@ function Copy-ClipboardData($Current) {
   return $snapshot
 }
 
+function Get-InvokePattern($Element) {
+  $pattern = $null
+  if ($Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    return $pattern
+  }
+  return $null
+}
+
+function Get-EditableValuePattern($Editor) {
+  $pattern = $null
+  if ($Editor.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) -and
+      !$pattern.Current.IsReadOnly) {
+    return $pattern
+  }
+  return $null
+}
+
+function Confirm-DesktopSubmission($Window, [Guid]$Id) {
+  for ($i = 0; $i -lt 24; $i++) {
+    $page = Get-SessionPage $Window $Id -IncludeOffscreen
+    if ($null -eq $page) { return 'send_unconfirmed' }
+    $editor = Get-TaskEditor $page -IncludeDisabled
+    if ($null -ne $editor -and (Get-ControlValue $editor -Editor) -ceq '') { return 'submitted' }
+    Start-Sleep -Milliseconds 65
+  }
+  return 'send_unconfirmed'
+}
+
+function Submit-ThroughControls($Window, [Guid]$Id, [string]$Prompt) {
+  # Use UI Automation actions bound to the verified window, without global keystrokes.
+  $page = Get-SessionPage $Window $Id -IncludeOffscreen
+  if ($null -eq $page) { return 'session_unavailable' }
+  $composer = Get-Composer $page
+  if ($null -eq $composer) { return 'background_input_unavailable' }
+  $initial = Get-ControlValue $composer.Editor -Editor
+  if ($null -eq $initial) { return 'background_input_unavailable' }
+  if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
+  $value = Get-EditableValuePattern $composer.Editor
+  if ($null -eq $value -or $null -eq (Get-InvokePattern $composer.Send)) {
+    return 'background_input_unavailable'
+  }
+  try { $value.SetValue($Prompt) } catch { return 'draft_unconfirmed' }
+  $expected = Normalize-Prompt $Prompt
+  for ($i = 0; $i -lt 24; $i++) {
+    $page = Get-SessionPage $Window $Id -IncludeOffscreen
+    if ($null -eq $page) { return 'draft_unconfirmed' }
+    $draft = Get-Composer $page
+    if ($null -ne $draft) {
+      $current = Get-ControlValue $draft.Editor -Editor
+      if ($null -ne $current -and $current.Length -ne 0 -and (Normalize-Prompt $current) -cne $expected) {
+        return 'draft_unconfirmed'
+      }
+      if ($null -ne $current -and (Normalize-Prompt $current) -ceq $expected -and $draft.Send.Current.IsEnabled) {
+        $invoke = Get-InvokePattern $draft.Send
+        if ($null -eq $invoke) { return 'draft_unconfirmed' }
+        try { $invoke.Invoke() } catch { return 'send_unconfirmed' }
+        return Confirm-DesktopSubmission $Window $Id
+      }
+    }
+    Start-Sleep -Milliseconds 65
+  }
+  return 'draft_unconfirmed'
+}
+
 function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   $Window = $Target.Window
-  $Handle = [IntPtr]$Window.Current.NativeWindowHandle
+  $Handle = [QoderReplyNative]::RootWindow([IntPtr]$Window.Current.NativeWindowHandle)
+  if ($Handle -eq [IntPtr]::Zero) { return 'session_unavailable' }
   if ([QoderReplyNative]::IsIconic($Handle)) {
     [void][QoderReplyNative]::ShowWindowAsync($Handle, 9)
   }
   [void][QoderReplyNative]::SetForegroundWindow($Handle)
-  if ([QoderReplyNative]::GetForegroundWindow() -ne $Handle) {
+  if (![QoderReplyNative]::IsForeground($Handle)) {
     try { $Window.SetFocus() } catch [InvalidOperationException] {}
   }
   $deadline = [DateTime]::UtcNow.AddSeconds(3)
-  while ([QoderReplyNative]::GetForegroundWindow() -ne $Handle -and [DateTime]::UtcNow -lt $deadline) {
+  while (![QoderReplyNative]::IsForeground($Handle) -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 70
   }
-  if ([QoderReplyNative]::GetForegroundWindow() -ne $Handle) { return 'focus_unavailable' }
   if ($Target.Link) {
-    $invoke = $null
-    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id -or
-        !$Target.Link.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+    $invoke = Get-InvokePattern $Target.Link
+    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id -or $null -eq $invoke) {
       return 'session_unavailable'
     }
     $invoke.Invoke()
   }
-  $page = Get-SessionPage $Window $Id
+  $page = Get-SessionPage $Window $Id -IncludeOffscreen
   $deadline = [DateTime]::UtcNow.AddSeconds(3)
   while ($null -eq $page -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 70
-    $page = Get-SessionPage $Window $Id
+    $page = Get-SessionPage $Window $Id -IncludeOffscreen
   }
   if ($null -eq $page) { return 'session_unavailable' }
+  if (![QoderReplyNative]::IsForeground($Handle)) {
+    return Submit-ThroughControls $Window $Id $Prompt
+  }
   $composer = Get-Composer $page
   if ($null -eq $composer) { return 'composer_unavailable' }
   $initial = Get-ControlValue $composer.Editor -Editor
   if ($null -eq $initial) { return 'composer_unavailable' }
   if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
 
-  $composer.Editor.SetFocus()
-  if (!(Test-EditorFocus $composer.Editor) -or [QoderReplyNative]::GetForegroundWindow() -ne $Handle) {
-    return 'focus_unavailable'
+  try { $composer.Editor.SetFocus() } catch [InvalidOperationException] {}
+  if (!(Test-EditorFocus $composer.Editor) -or ![QoderReplyNative]::IsForeground($Handle)) {
+    return Submit-ThroughControls $Window $Id $Prompt
   }
   $sequence = [QoderReplyNative]::GetClipboardSequenceNumber()
   try {
@@ -163,7 +243,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
         ![QoderReplyNative]::SendShortcut($Handle, $true)) { return 'draft_unconfirmed' }
     for ($i = 0; $i -lt 24; $i++) {
       $page = Get-SessionPage $Window $Id
-      if ($null -eq $page -or [QoderReplyNative]::GetForegroundWindow() -ne $Handle) { return 'draft_unconfirmed' }
+      if ($null -eq $page -or ![QoderReplyNative]::IsForeground($Handle)) { return 'draft_unconfirmed' }
       $draft = Get-Composer $page
       $value = if ($draft) { Get-ControlValue $draft.Editor -Editor } else { $null }
       if ($null -ne $value -and (Normalize-Prompt $value) -ceq (Normalize-Prompt $Prompt) -and
@@ -187,14 +267,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
     return 'draft_unconfirmed'
   }
   if (![QoderReplyNative]::SendShortcut($Handle, $false)) { return 'send_unconfirmed' }
-  for ($i = 0; $i -lt 24; $i++) {
-    $page = Get-SessionPage $Window $Id
-    if ($null -eq $page) { return 'send_unconfirmed' }
-    $current = Get-Composer $page
-    if ($null -ne $current -and (Get-ControlValue $current.Editor -Editor) -ceq '') { return 'submitted' }
-    Start-Sleep -Milliseconds 65
-  }
-  return 'send_unconfirmed'
+  return Confirm-DesktopSubmission $Window $Id
 }
 
 # Load Windows UI APIs only for the executable entry point.
@@ -208,6 +281,7 @@ using System.Text;
 public static class QoderReplyNative
 {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
@@ -249,15 +323,25 @@ public static class QoderReplyNative
         return new Input { Kind = 1, Data = new InputData { Key = new KeyboardInput { Key = key, Flags = up ? 2u : 0u } } };
     }
 
+    public static IntPtr RootWindow(IntPtr window)
+    {
+        return window == IntPtr.Zero ? IntPtr.Zero : GetAncestor(window, 2);
+    }
+
+    public static bool IsForeground(IntPtr root)
+    {
+        return root != IntPtr.Zero && RootWindow(GetForegroundWindow()) == root;
+    }
+
     public static bool SendShortcut(IntPtr window, bool paste)
     {
-        if (GetForegroundWindow() != window || !IsInteractiveDesktop()) return false;
+        if (!IsForeground(window) || !IsInteractiveDesktop()) return false;
         foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C })
             if (GetAsyncKeyState(key) < 0) return false;
         Input[] keys = paste
             ? new[] { Key(0x11, false), Key(0x56, false), Key(0x56, true), Key(0x11, true) }
             : new[] { Key(0x0D, false), Key(0x0D, true) };
-        if (GetForegroundWindow() != window) return false;
+        if (!IsForeground(window)) return false;
         return SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input))) == keys.Length;
     }
 }
