@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -77,6 +78,26 @@ export function resolveLarkCommand(config, platform, env) {
   return [nativeLarkBinary(launcher, executable, windows) || launcher]
 }
 
+function qoderDesktopApplication(app) {
+  return {
+    async submit(sessionId, prompt) {
+      const directory = await mkdtemp(join(tmpdir(), 'qoder-feishu-reply-'))
+      const input = join(directory, 'input')
+      const output = join(directory, 'output')
+      try {
+        await writeFile(input, prompt, { flag: 'wx', mode: 0o600 })
+        await writeFile(output, '', { flag: 'wx', mode: 0o600 })
+        await exec('/usr/bin/open', ['-W', '-n', '-g', '-a', app,
+          '--stdin', input, '--stdout', output, '--args', '--submit', sessionId],
+        { timeout: 15000, maxBuffer: 4096 })
+        return (await readFile(output, 'utf8')).trim()
+      } finally {
+        await rm(directory, { recursive: true, force: true })
+      }
+    },
+  }
+}
+
 export function createRuntime(config, state, options = {}) {
   const { platform = process.platform, home = homedir(), env = process.env } = options
   const windows = platform === 'win32'
@@ -94,7 +115,8 @@ export function createRuntime(config, state, options = {}) {
   return {
     platform, codexHome, qoderHome,
     lark: command(lark, platform), codex: command(codex, platform), qoder: command(qoder, platform),
-    qoderDesktop: config.qoder?.desktopCommand ? command(config.qoder.desktopCommand, platform) : null,
+    qoderDesktop: platform === 'darwin' && typeof config.qoder?.desktopApp === 'string' &&
+      isAbsolute(config.qoder.desktopApp) ? qoderDesktopApplication(config.qoder.desktopApp) : null,
     desktopStop: desktopStop ? command(desktopStop, platform) : null,
   }
 }

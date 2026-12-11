@@ -157,19 +157,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
     update('qoder_desktop_pending')
     let status = 'send_unconfirmed'
     try {
-      const child = qoderDesktop.spawn(['--submit', session.session_id], {
-        signal: AbortSignal.timeout(15_000), stdio: ['pipe', 'pipe', 'ignore'],
-      })
-      const outcome = new Promise((resolve) => {
-        child.once('error', () => resolve('send_unconfirmed'))
-        let output = ''
-        child.stdout.setEncoding('utf8')
-        child.stdout.on('data', (chunk) => { if (output.length < 256) output += chunk.slice(0, 256) })
-        child.once('close', (code) => resolve(code === 0 ? output.trim() : 'send_unconfirmed'))
-      })
-      child.stdin.on('error', () => {})
-      child.stdin.end(prompt)
-      status = await outcome
+      status = await qoderDesktop.submit(session.session_id, prompt)
     } catch {}
     const delivery = one('SELECT turn FROM qoder_desktop_deliveries WHERE message_id = ?', event.message_id)
     if (!delivery || delivery.turn || status === 'submitted') return

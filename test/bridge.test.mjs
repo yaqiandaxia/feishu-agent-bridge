@@ -167,18 +167,9 @@ test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t)
 
 test('桌面续办按原会话的 Hook 绑定飞书回复，全程没有启动 Qoder CLI', async () => {
   const submitted = []
-  const command = { spawn(args) {
-    const child = new EventEmitter()
-    child.stdin = new PassThrough()
-    child.stdout = new PassThrough()
-    let prompt = ''
-    child.stdin.on('data', (chunk) => { prompt += chunk })
-    child.stdin.on('end', () => {
-      submitted.push({ args, prompt })
-      child.stdout.end('submitted\n')
-      child.emit('close', 0)
-    })
-    return child
+  const command = { async submit(sessionId, prompt) {
+    submitted.push({ sessionId, prompt })
+    return 'submitted'
   } }
   const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('darwin', undefined, { command })
   const hook = (input) => recordHook(store.db, 'qoder', hookNormalizers.get('qoder')({
@@ -190,7 +181,7 @@ test('桌面续办按原会话的 Hook 绑定飞书回复，全程没有启动 Q
     await bridge.tick()
     store.sql('UPDATE notifications SET message_id=?,chat_id=? WHERE thread_id=?', 'om_qroot', chat, 'qoder:'+qoderId)
     await bridge.onReply(event('om_qdesktop', '原会话继续', 'om_qroot'))
-    assert.deepEqual(submitted, [{ args:['--submit',qoderId], prompt:'原会话继续' }])
+    assert.deepEqual(submitted, [{ sessionId:qoderId, prompt:'原会话继续' }])
     assert.equal(calls.qoder.length, 0)
     assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_qdesktop').status, 'qoder_desktop_pending')
     hook({ hook_event_name:'UserPromptSubmit', prompt:'另一个桌面操作' })
