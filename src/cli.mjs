@@ -52,6 +52,10 @@ async function main() {
   if (action === 'doctor') {
     let failures = 0
     for (const name of ['lark', ...startup]) {
+      if (name === 'qoder' && config.qoder?.replyMode === 'desktop') {
+        console.log('Qoder 桌面续办 ' + (runtime.qoderDesktop ? '已配置，需在原会话验证' : '待配置桌面助手'))
+        continue
+      }
       try {
         const { stdout } = await runtime[name].run(['--version'], { timeout: 6000, maxBuffer: 4096 })
         console.log(name + ' ' + stdout.trim())

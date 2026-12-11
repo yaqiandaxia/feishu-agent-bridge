@@ -2,12 +2,13 @@ import { closeSync, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { basename, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { idempotencyKey, parse, readAt } from '../util.mjs'
+import { hashQoderPrompt } from '../hook-inbox.mjs'
 
 const matches = (value) => /^qoder:[a-zA-Z0-9_-]{8,128}$/.test(value)
 const parseReference = (value) => matches(value) ? value : null
 const title = (notice) => 'Qoder · ' + basename(notice.cwd)
 
-export function createQoderAdapter({ qoder, qoderHome, platform, store, publish, setPushPreference, send }) {
+export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, platform, store, publish, setPushPreference, send }) {
   const { sql, one, all, db } = store
   db.exec(`
   CREATE TABLE IF NOT EXISTS qoder_sessions (
@@ -18,9 +19,15 @@ export function createQoderAdapter({ qoder, qoderHome, platform, store, publish,
     id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, cwd TEXT NOT NULL,
     transcript TEXT NOT NULL, event TEXT NOT NULL, command TEXT, result TEXT, arrived_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS qoder_desktop_deliveries (
+    thread_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, prompt_hash TEXT NOT NULL,
+    requested_at INTEGER NOT NULL, turn TEXT
+  );
   `)
   const qoderRuns = new Map()
   const qoderProjects = join(qoderHome, 'projects')
+  const desktopMode = config?.qoder?.replyMode === 'desktop'
+  const desktopDeadline = 2 * 60_000
 
   function qoderSession(threadId) {
     return one('SELECT * FROM qoder_sessions WHERE thread_id = ?', threadId)
@@ -81,6 +88,30 @@ export function createQoderAdapter({ qoder, qoderHome, platform, store, publish,
     if (started && event.command) {
       setPushPreference(threadId, event.command === '关闭飞书推送', event.received_at, 'qoder:command:' + turn)
     }
+    const delivery = desktopMode && one('SELECT * FROM qoder_desktop_deliveries WHERE thread_id = ?', threadId)
+    if (delivery && started && !delivery.turn && delivery.prompt_hash === event.prompt_hash &&
+        event.received_at >= delivery.requested_at && event.received_at < delivery.requested_at + desktopDeadline) {
+      sql('UPDATE qoder_desktop_deliveries SET turn = ? WHERE thread_id = ?', String(turn), threadId)
+      sql('UPDATE replies SET status = ?, turn_id = ? WHERE message_id = ?',
+        'qoder_desktop_running', String(turn), delivery.message_id)
+    }
+    if (delivery?.turn === String(turn) && !started) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const reply = event.kind === 'turn.completed' && Boolean(event.result?.trim())
+        if (event.result) {
+          storeQoderResult(session, threadId + '/' + turn, event.result, delivery.message_id, event.received_at)
+        }
+        sql('UPDATE replies SET status = ? WHERE message_id = ?',
+          reply ? 'qoder_completed' : 'qoder_failed', delivery.message_id)
+        sql('DELETE FROM qoder_desktop_deliveries WHERE thread_id = ?', threadId)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+      return true
+    }
     if (event.result && !one('SELECT 1 FROM desktop_push_commands WHERE turn_id = ?', 'qoder:command:' + turn)) {
       storeQoderResult(session, threadId + '/' + turn, event.result, null, event.received_at)
     }
@@ -98,6 +129,65 @@ export function createQoderAdapter({ qoder, qoderHome, platform, store, publish,
 
   function onHook(event) {
     return applyEvent(event, 'hook:' + event.id)
+  }
+
+  async function submitDesktopReply(event, session, update, respond) {
+    if (!qoderDesktop) {
+      update('qoder_desktop_unavailable')
+      await respond('Qoder 桌面续办助手尚未配置。原会话 ID：`' + session.session_id + '`')
+      return
+    }
+    const now = Date.now()
+    const threadId = session.thread_id
+    const expired = one(`SELECT message_id FROM qoder_desktop_deliveries
+      WHERE thread_id = ? AND turn IS NULL AND requested_at <= ?`, threadId, now - desktopDeadline)
+    if (expired) {
+      sql('UPDATE replies SET status = ? WHERE message_id = ?', 'qoder_desktop_unconfirmed', expired.message_id)
+      sql('DELETE FROM qoder_desktop_deliveries WHERE thread_id = ?', threadId)
+    }
+    const prompt = event.content.trim()
+    const inserted = sql(`INSERT OR IGNORE INTO qoder_desktop_deliveries
+      (thread_id, message_id, prompt_hash, requested_at) VALUES (?, ?, ?, ?)`,
+    threadId, event.message_id, hashQoderPrompt(prompt), now).changes
+    if (!inserted) {
+      update('qoder_busy')
+      await respond('原 Qoder 桌面会话还有一条续办待确认，请等该轮结束。')
+      return
+    }
+    update('qoder_desktop_pending')
+    let status = 'send_unconfirmed'
+    try {
+      const child = qoderDesktop.spawn(['--submit', session.session_id], {
+        signal: AbortSignal.timeout(15_000), stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      const outcome = new Promise((resolve) => {
+        child.once('error', () => resolve('send_unconfirmed'))
+        let output = ''
+        child.stdout.setEncoding('utf8')
+        child.stdout.on('data', (chunk) => { if (output.length < 256) output += chunk.slice(0, 256) })
+        child.once('close', (code) => resolve(code === 0 ? output.trim() : 'send_unconfirmed'))
+      })
+      child.stdin.on('error', () => {})
+      child.stdin.end(prompt)
+      status = await outcome
+    } catch {}
+    const delivery = one('SELECT turn FROM qoder_desktop_deliveries WHERE message_id = ?', event.message_id)
+    if (!delivery || delivery.turn || status === 'submitted') return
+    const reasons = {
+      accessibility_unavailable: 'Qoder 桌面助手需要 macOS 辅助功能授权。',
+      desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
+      session_unavailable: '桌面端未找到可核对的原会话。请在 Qoder 打开原会话。',
+      draft_exists: '原会话已有草稿，请先处理草稿。',
+      draft_unconfirmed: '未确认原会话草稿已经就绪，请检查桌面输入框。',
+      invalid_request: '原会话 ID 或续办内容无法被桌面端识别。',
+    }
+    const reason = Object.hasOwn(reasons, status) ? reasons[status] : null
+    if (reason) {
+      sql('DELETE FROM qoder_desktop_deliveries WHERE message_id = ?', event.message_id)
+      update('qoder_desktop_unavailable')
+    }
+    await respond((reason ?? '暂未确认 Qoder 桌面端已发送。请先查看原会话，再决定是否重试。') +
+      '\n\n原会话 ID：`' + session.session_id + '`')
   }
 
   async function onQoderReply(event, session, update) {
@@ -128,6 +218,10 @@ export function createQoderAdapter({ qoder, qoderHome, platform, store, publish,
     if (session.active || running) {
       update('qoder_busy')
       await respond('这个 Qoder 会话正在运行。请等这一轮结束后，再发下一条指令。')
+      return
+    }
+    if (desktopMode) {
+      await submitDesktopReply(event, session, update, respond)
       return
     }
     if (!readQoderHistory(session)?.length) {

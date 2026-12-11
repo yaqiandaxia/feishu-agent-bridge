@@ -19,7 +19,7 @@ const qoderId = '28431e27-f6ff-4aaf-9a1e-b8093faea07e'
 const chat = 'oc_test'
 const owner = 'ou_test'
 
-function fixture(platform = process.platform, qoderResult = { session_id: qoderId, result: 'Q 后续结果' }) {
+function fixture(platform = process.platform, qoderResult = { session_id: qoderId, result: 'Q 后续结果' }, desktop) {
   const root = mkdtempSync(join(tmpdir(), 'feishu-agent-bridge-test-'))
   const store = openStore(join(root, 'bridge.sqlite'))
   const codexHome = join(root, 'codex')
@@ -42,7 +42,7 @@ function fixture(platform = process.platform, qoderResult = { session_id: qoderI
   writeFileSync(transcript,JSON.stringify({sessionId:qoderId,entrypoint:'cli'})+'\n')
   const calls = {lark:[], codex:[], qoder:[]}
   const runtime = {
-    platform, codexHome, qoderHome, desktopStop: null,
+    platform, codexHome, qoderHome, desktopStop: null, qoderDesktop: desktop?.command,
     lark: { run: async (args) => {
       calls.lark.push(args)
       if (args.includes('reactions')) return {stdout:'{"data":{"reaction_type":{"emoji_type":"OK"}}}'}
@@ -68,7 +68,7 @@ function fixture(platform = process.platform, qoderResult = { session_id: qoderI
     }},
   }
   const bridge = createBridge({
-    config:{owner,enableFrom:0,desktopCommandsFrom:0,pilot:{},pilotOnly:false},
+    config:{owner,enableFrom:0,desktopCommandsFrom:0,pilot:{},pilotOnly:false,qoder:desktop&&{replyMode:'desktop'}},
     runtime,store,factories:[...builtins.values()],log:()=>{},
   })
   const enqueue = (event,result=null,control=null) => store.sql(
@@ -162,6 +162,66 @@ test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t)
         store.db.close()
       }
     })
+  }
+})
+
+test('桌面续办按原会话的 Hook 绑定飞书回复，全程没有启动 Qoder CLI', async () => {
+  const submitted = []
+  const command = { spawn(args) {
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    let prompt = ''
+    child.stdin.on('data', (chunk) => { prompt += chunk })
+    child.stdin.on('end', () => {
+      submitted.push({ args, prompt })
+      child.stdout.end('submitted\n')
+      child.emit('close', 0)
+    })
+    return child
+  } }
+  const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('darwin', undefined, { command })
+  const hook = (input) => recordHook(store.db, 'qoder', hookNormalizers.get('qoder')({
+    session_id:qoderId, cwd:qcwd, transcript_path:transcript, ...input,
+  }))
+  try {
+    enqueue('UserPromptSubmit')
+    enqueue('Stop', '桌面首条回复')
+    await bridge.tick()
+    store.sql('UPDATE notifications SET message_id=?,chat_id=? WHERE thread_id=?', 'om_qroot', chat, 'qoder:'+qoderId)
+    await bridge.onReply(event('om_qdesktop', '原会话继续', 'om_qroot'))
+    assert.deepEqual(submitted, [{ args:['--submit',qoderId], prompt:'原会话继续' }])
+    assert.equal(calls.qoder.length, 0)
+    assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_qdesktop').status, 'qoder_desktop_pending')
+    hook({ hook_event_name:'UserPromptSubmit', prompt:'另一个桌面操作' })
+    hook({ hook_event_name:'Stop', last_assistant_message:'普通的桌面结果' })
+    await bridge.tick()
+    assert.equal(store.one('SELECT COUNT(*) AS n FROM notifications WHERE reply_to=?','om_qdesktop').n, 0)
+    hook({ hook_event_name:'UserPromptSubmit', prompt:'原会话继续' })
+    hook({ hook_event_name:'Stop', last_assistant_message:'原会话的续办结果' })
+    await bridge.tick()
+    const result = store.one('SELECT * FROM notifications WHERE reply_to=?','om_qdesktop')
+    assert.equal(result.thread_id, 'qoder:'+qoderId)
+    assert.equal(result.result, '原会话的续办结果')
+    assert.ok(await bridge.sendResult(result))
+    assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_qdesktop').status, 'qoder_completed')
+    assert.equal(store.one('SELECT COUNT(*) AS n FROM qoder_desktop_deliveries').n, 0)
+  } finally {
+    store.db.close()
+  }
+})
+
+test('桌面助手未配置时拒绝续办，没有回退到 CLI', async () => {
+  const { bridge, store, enqueue, calls, event } = fixture('darwin', undefined, {})
+  try {
+    enqueue('Stop', '桌面首条回复')
+    await bridge.tick()
+    store.sql('UPDATE notifications SET message_id=?,chat_id=? WHERE thread_id=?', 'om_qroot', chat, 'qoder:'+qoderId)
+    await bridge.onReply(event('om_nohelper', '测试', 'om_qroot'))
+    assert.equal(calls.qoder.length, 0)
+    assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_nohelper').status, 'qoder_desktop_unavailable')
+  } finally {
+    store.db.close()
   }
 })
 

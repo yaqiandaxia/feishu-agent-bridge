@@ -94,6 +94,7 @@ export function createRuntime(config, state, options = {}) {
   return {
     platform, codexHome, qoderHome,
     lark: command(lark, platform), codex: command(codex, platform), qoder: command(qoder, platform),
+    qoderDesktop: config.qoder?.desktopCommand ? command(config.qoder.desktopCommand, platform) : null,
     desktopStop: desktopStop ? command(desktopStop, platform) : null,
   }
 }

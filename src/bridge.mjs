@@ -198,7 +198,8 @@ export function createBridge({ config, runtime, store, factories, log = console.
         sql('UPDATE agent_hook_events SET available_at = ? WHERE id = ?', now + 2500, event.id)
         continue
       }
-      sql(`UPDATE agent_hook_events SET status = ?, command = NULL, result = NULL, transcript = NULL WHERE id = ?`,
+      sql(`UPDATE agent_hook_events SET status = ?, command = NULL, result = NULL, transcript = NULL,
+        prompt_hash = NULL WHERE id = ?`,
         handled ? 'processed' : 'unconfirmed', event.id)
       if (!handled) log(`hook unconfirmed (${adapter.id}/${event.kind})`)
     }

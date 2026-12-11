@@ -39,9 +39,14 @@ function qoderHook(data) {
   const turnId = token(data.turn_id)
   const prompt = event.kind === 'turn.started' && typeof data.prompt === 'string' ? data.prompt.trim() : ''
   const command = /^(关闭|开启)飞书推送$/.test(prompt) ? prompt : null
+  const promptHash = prompt ? hashQoderPrompt(prompt) : null
   const result = event.kind === 'turn.completed' && typeof data.last_assistant_message === 'string' ?
     data.last_assistant_message : event.kind === 'turn.failed' ? 'Qoder 执行未完成。请在原会话查看错误详情。' : null
-  return { ...event, turnId, identity: token(data.event_id) ?? turnId, command, result }
+  return { ...event, turnId, identity: token(data.event_id) ?? turnId, command, result, promptHash }
+}
+
+export function hashQoderPrompt(prompt) {
+  return createHash('sha256').update(prompt.replaceAll('\r\n', '\n').trim()).digest('hex')
 }
 
 export const hookNormalizers = new Map([['codex', codexHook], ['qoder', qoderHook]])
@@ -52,10 +57,19 @@ export function createHookInbox(db) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       agent TEXT NOT NULL, kind TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT,
       cwd TEXT NOT NULL, transcript TEXT, command TEXT, result TEXT, received_at INTEGER NOT NULL,
-      event_key TEXT UNIQUE, available_at INTEGER NOT NULL DEFAULT 0, status TEXT
+      event_key TEXT UNIQUE, available_at INTEGER NOT NULL DEFAULT 0, status TEXT, prompt_hash TEXT
     );
     CREATE INDEX IF NOT EXISTS agent_hook_pending ON agent_hook_events (agent, id) WHERE status IS NULL;
   `)
+  const hasPromptHash = () => db.prepare('PRAGMA table_info(agent_hook_events)').all()
+    .some((column) => column.name === 'prompt_hash')
+  if (!hasPromptHash()) {
+    try {
+      db.exec('ALTER TABLE agent_hook_events ADD COLUMN prompt_hash TEXT')
+    } catch (error) {
+      if (!hasPromptHash()) throw error
+    }
+  }
 }
 
 export function recordHook(db, agent, event) {
@@ -63,9 +77,10 @@ export function recordHook(db, agent, event) {
     agent, event.sessionId, event.kind, event.identity,
   ])).digest('hex') : null
   return db.prepare(`INSERT OR IGNORE INTO agent_hook_events
-    (agent,kind,session_id,turn_id,cwd,transcript,command,result,received_at,event_key)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(agent, event.kind, event.sessionId, event.turnId ?? null,
-    event.cwd, event.transcript ?? '', event.command ?? null, event.result ?? null, event.receivedAt, key)
+    (agent,kind,session_id,turn_id,cwd,transcript,command,result,received_at,event_key,prompt_hash)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(agent, event.kind, event.sessionId, event.turnId ?? null,
+    event.cwd, event.transcript ?? '', event.command ?? null, event.result ?? null, event.receivedAt,
+    key, event.promptHash ?? null)
 }
 
 export function ingestHook(agent, data, databasePath) {
