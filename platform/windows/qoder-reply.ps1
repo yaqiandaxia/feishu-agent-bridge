@@ -99,6 +99,15 @@ function Test-EditorFocus($Editor) {
   return $false
 }
 
+function Wait-EditorFocus($Editor) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(2)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    if (Test-EditorFocus $Editor) { return $true }
+    Start-Sleep -Milliseconds 60
+  }
+  return (Test-EditorFocus $Editor)
+}
+
 function Normalize-Prompt([string]$Text) {
   return $Text.Replace("`r`n", "`n")
 }
@@ -209,16 +218,19 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   $Window = $Target.Window
   $Handle = [QoderReplyNative]::RootWindow([IntPtr]$Window.Current.NativeWindowHandle)
   if ($Handle -eq [IntPtr]::Zero) { return 'session_unavailable' }
+  $previous = [QoderReplyNative]::RootWindow([QoderReplyNative]::GetForegroundWindow())
+  $submit = {
   if ([QoderReplyNative]::IsIconic($Handle)) {
     [void][QoderReplyNative]::ShowWindowAsync($Handle, 9)
   }
-  [void][QoderReplyNative]::SetForegroundWindow($Handle)
+  [void][QoderReplyNative]::ForceForegroundWindow($Handle)
   if (![QoderReplyNative]::IsForeground($Handle)) {
     try { $Window.SetFocus() } catch [InvalidOperationException] {}
   }
   $deadline = [DateTime]::UtcNow.AddSeconds(3)
   while (![QoderReplyNative]::IsForeground($Handle) -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 70
+    [void][QoderReplyNative]::ForceForegroundWindow($Handle)
   }
   $page = Open-SessionPage $Target $Id
   if ($null -eq $page) { return 'session_unavailable' }
@@ -232,7 +244,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
 
   try { $composer.Editor.SetFocus() } catch [InvalidOperationException] {}
-  if (!(Test-EditorFocus $composer.Editor) -or ![QoderReplyNative]::IsForeground($Handle)) {
+  if (!(Wait-EditorFocus $composer.Editor) -or ![QoderReplyNative]::IsForeground($Handle)) {
     return Submit-ThroughControls $Window $Id $Prompt
   }
   $sequence = [QoderReplyNative]::GetClipboardSequenceNumber()
@@ -282,6 +294,13 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   }
   if (![QoderReplyNative]::SendShortcut($Handle, $false)) { return 'send_unconfirmed' }
   return Confirm-DesktopSubmission $Window $Id
+  }
+  try { & $submit } finally {
+    # Hand the desktop back to whatever the user was doing before the reply.
+    if ($previous -ne [IntPtr]::Zero -and $previous -ne $Handle) {
+      [void][QoderReplyNative]::ForceForegroundWindow($previous)
+    }
+  }
 }
 
 # Load Windows UI APIs only for the executable entry point.
@@ -297,6 +316,10 @@ public static class QoderReplyNative
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr processId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
@@ -345,6 +368,43 @@ public static class QoderReplyNative
     public static bool IsForeground(IntPtr root)
     {
         return root != IntPtr.Zero && RootWindow(GetForegroundWindow()) == root;
+    }
+
+    private static DateTime lastUnlock = DateTime.MinValue;
+
+    // A background process is denied activation even when attached to the
+    // foreground thread; a synthetic Alt marks this input queue as active so
+    // SetForegroundWindow is allowed.
+    private static void UnlockForeground()
+    {
+        if ((DateTime.UtcNow - lastUnlock).TotalMilliseconds < 300) return;
+        lastUnlock = DateTime.UtcNow;
+        Input[] keys = new[] { Key(0x12, false), Key(0x12, true) };
+        SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input)));
+    }
+
+    public static bool ForceForegroundWindow(IntPtr window)
+    {
+        if (IsForeground(window)) return true;
+        IntPtr foreground = GetForegroundWindow();
+        uint foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, IntPtr.Zero);
+        uint currentThread = GetCurrentThreadId();
+        bool attached = foregroundThread != 0 && foregroundThread != currentThread &&
+            AttachThreadInput(foregroundThread, currentThread, true);
+        try
+        {
+            if (SetForegroundWindow(window)) { }
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(foregroundThread, currentThread, false);
+        }
+        if (IsForeground(window)) return true;
+        UnlockForeground();
+        SetForegroundWindow(window);
+        return IsForeground(window);
     }
 
     public static bool SendShortcut(IntPtr window, bool paste)
