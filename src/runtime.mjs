@@ -1,0 +1,103 @@
+import { execFile, spawn } from 'node:child_process'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
+
+const exec = promisify(execFile)
+
+export function stateDirectory(env = process.env, platform = process.platform, home = homedir()) {
+  return resolve(env.FEISHU_BRIDGE_HOME || (platform === 'win32'
+    ? join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'FeishuAgentBridge')
+    : join(home, '.feishu-agent-bridge')))
+}
+
+export function loadConfig(state) {
+  const value = JSON.parse(readFileSync(join(state, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))
+  if (typeof value.owner !== 'string' || !/^ou_[a-zA-Z0-9]+$/.test(value.owner)) {
+    throw new Error('config.json 需要填写飞书本人的 open_id（owner）')
+  }
+  return { enableFrom: Date.now(), pilot: {}, ...value }
+}
+
+export function command(argv, platform = process.platform) {
+  if (!Array.isArray(argv) || !argv.length || argv.some((value) => typeof value !== 'string' || !value)) {
+    throw new Error('工具命令必须是非空参数数组')
+  }
+  const [file, ...prefix] = argv
+  if (platform === 'win32' && /\.(?:bat|cmd|ps1)$/i.test(file)) {
+    throw new Error('Windows 请配置 .exe，或者用 node.exe 和 JavaScript 入口组成命令')
+  }
+  const options = { windowsHide: true, shell: false }
+  return {
+    run: (args, overrides = {}) => exec(file, [...prefix, ...args], { ...options, ...overrides }),
+    spawn: (args, overrides = {}) => spawn(file, [...prefix, ...args], { ...options, ...overrides }),
+  }
+}
+
+function searchPath(names, env) {
+  for (const dir of (env.PATH || env.Path || '').split(delimiter)) {
+    if (!dir || !isAbsolute(dir)) continue
+    for (const name of names) {
+      const candidate = join(dir, name)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return null
+}
+
+function nativeLarkBinary(launcher, executable, windows) {
+  try {
+    const script = realpathSync(launcher)
+    if (!script.endsWith(sep + join('@larksuite', 'cli', 'scripts', 'run.js'))) return null
+    const binary = join(dirname(script), '..', 'bin', executable)
+    // Let the Windows launcher recover interrupted updates.
+    if (windows && existsSync(binary + '.old')) return null
+    if (!statSync(binary).isFile()) return null
+    accessSync(binary, constants.X_OK)
+    return binary
+  } catch {
+    return null
+  }
+}
+
+export function resolveLarkCommand(config, platform, env) {
+  if (config.lark?.command != null) return config.lark.command
+  const windows = platform === 'win32'
+  const executable = windows ? 'lark-cli.exe' : 'lark-cli'
+  if (windows) {
+    const launcher = env.APPDATA && join(env.APPDATA, 'npm', 'node_modules', '@larksuite', 'cli', 'scripts', 'run.js')
+    if (launcher && existsSync(launcher)) {
+      const binary = nativeLarkBinary(launcher, executable, windows)
+      return binary ? [binary] : [process.execPath, launcher]
+    }
+    return [searchPath([executable], env) || executable]
+  }
+  const launcher = searchPath([executable], env) || '/opt/homebrew/bin/lark-cli'
+  return [nativeLarkBinary(launcher, executable, windows) || launcher]
+}
+
+export function createRuntime(config, state, options = {}) {
+  const { platform = process.platform, home = homedir(), env = process.env } = options
+  const windows = platform === 'win32'
+  const codexHome = resolve(config.codex?.home || env.CODEX_HOME || join(home, '.codex'))
+  const qoderHome = resolve(config.qoder?.home || join(home, '.qoder'))
+  const lark = resolveLarkCommand(config, platform, env)
+  const appCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+  const codex = config.codex?.command || [!windows && existsSync(appCodex) ? appCodex :
+    searchPath(windows ? ['codex.exe'] : ['codex'], env) || (windows ? 'codex.exe' : 'codex')]
+  const installedQoder = join(home, '.local', 'bin', windows ? 'qodercli.exe' : 'qodercli')
+  const qoder = config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
+    searchPath(windows ? ['qodercli.exe', 'qoder.exe'] : ['qodercli', 'qoder'], env) || (windows ? 'qodercli.exe' : 'qoder')]
+  const bundledStop = join(state, 'Codex Feishu Stop.app', 'Contents', 'MacOS', 'stop-desktop')
+  const desktopStop = config.codex?.stopCommand || (platform === 'darwin' && existsSync(bundledStop) ? [bundledStop] : null)
+  return {
+    platform, codexHome, qoderHome,
+    lark: command(lark, platform), codex: command(codex, platform), qoder: command(qoder, platform),
+    desktopStop: desktopStop ? command(desktopStop, platform) : null,
+  }
+}
+
+export function createStateDirectory(state) {
+  mkdirSync(state, { recursive: true, mode: 0o700 })
+}
