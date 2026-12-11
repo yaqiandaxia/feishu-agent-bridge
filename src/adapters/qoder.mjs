@@ -170,6 +170,8 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       accessibility_unavailable: 'Qoder 桌面助手需要 macOS 辅助功能授权。',
       desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
       session_unavailable: '桌面端未找到可核对的原会话。请在 Qoder 打开原会话。',
+      focus_unavailable: 'Qoder 原窗口尚未取得桌面焦点。请将原会话窗口切到前台后再试。',
+      composer_unavailable: '已定位到 Qoder 原会话，当前输入框尚未准备好。请检查是否有弹窗或正在运行的任务。',
       draft_exists: '原会话已有草稿，请先处理草稿。',
       draft_unconfirmed: '未确认原会话草稿已经就绪，请检查桌面输入框。',
       invalid_request: '原会话 ID 或续办内容无法被桌面端识别。',

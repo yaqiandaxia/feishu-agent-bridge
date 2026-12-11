@@ -39,8 +39,9 @@ func session(_ element: AXUIElement) -> UUID? {
 }
 
 func named(_ element: AXUIElement, _ labels: [String]) -> Bool {
-    [kAXTitleAttribute, kAXDescriptionAttribute].contains { attribute in
-        text(element, attribute).map(labels.contains) ?? false
+    [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute].contains { attribute in
+        guard let name = text(element, attribute) else { return false }
+        return labels.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 }
 
@@ -71,8 +72,10 @@ func enabled(_ element: AXUIElement) -> Bool {
 }
 
 func paste(_ prompt: String, _ pid: pid_t, into editor: AXUIElement) -> Bool {
-    guard AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success,
-          value(editor, kAXFocusedAttribute) as? Bool == true,
+    if value(editor, kAXFocusedAttribute) as? Bool != true {
+        AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+    guard value(editor, kAXFocusedAttribute) as? Bool == true,
           let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
           let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { return false }
     let clipboard = NSPasteboard.general
@@ -102,7 +105,7 @@ func paste(_ prompt: String, _ pid: pid_t, into editor: AXUIElement) -> Bool {
     up.flags = .maskCommand
     down.postToPid(pid)
     up.postToPid(pid)
-    for _ in 0..<15 {
+    for _ in 0..<36 {
         if text(editor, kAXValueAttribute) == prompt { return true }
         usleep(40_000)
     }
@@ -121,36 +124,67 @@ let instances = NSRunningApplication.runningApplications(withBundleIdentifier: "
 guard instances.count == 1, let running = instances.first else { finish("desktop_unavailable") }
 let application = AXUIElementCreateApplication(running.processIdentifier)
 AXUIElementSetMessagingTimeout(application, 0.5)
-let windows = value(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-let open = windows.filter { conversation($0, expected) != nil }
-guard open.count <= 1 else { finish("session_unavailable") }
-let window: AXUIElement
-if let existing = open.first {
-    window = existing
+let verifyOnly = args[1] == "--verify"
+let prompt: String
+if verifyOnly {
+    prompt = ""
 } else {
+    let blob = FileHandle.standardInput.readDataToEndOfFile()
+    guard !blob.isEmpty, blob.count <= 128 * 1024, let input = String(data: blob, encoding: .utf8) else {
+        finish("invalid_request")
+    }
+    prompt = input
+    // Activate the running app without opening a file, URL, or new conversation.
+    running.activate()
+    AXUIElementSetAttributeValue(application, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+}
+
+func selectWindow() -> AXUIElement? {
+    let windows = value(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let open = windows.filter { conversation($0, expected) != nil }
+    if open.count == 1 { return open.first }
+    guard open.isEmpty else { return nil }
     let links = windows.flatMap { window in
         descendants(window).filter {
             text($0, kAXRoleAttribute) == "AXLink" && session($0) == expected
         }.map { (window, $0) }
     }
-    guard links.count == 1, let (target, link) = links.first else { finish("session_unavailable") }
-    window = target
-    if args[1] == "--verify" { finish("session_link_available") }
-    guard AXUIElementPerformAction(link, kAXPressAction as CFString) == .success else { finish("session_unavailable") }
+    guard links.count == 1, let (window, link) = links.first else { return nil }
+    if verifyOnly { finish("session_link_available") }
+    guard AXUIElementPerformAction(link, kAXPressAction as CFString) == .success else { return nil }
+    return window
 }
-if args[1] == "--verify" { finish("ready") }
-let blob = FileHandle.standardInput.readDataToEndOfFile()
-guard !blob.isEmpty, blob.count <= 128 * 1024, let prompt = String(data: blob, encoding: .utf8) else {
-    finish("invalid_request")
+
+var selected: AXUIElement?
+let selectionDeadline = Date().addingTimeInterval(3)
+repeat {
+    selected = selectWindow()
+    if selected != nil || verifyOnly { break }
+    usleep(140_000)
+} while Date() < selectionDeadline
+guard let window = selected else {
+    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier
+    finish(!verifyOnly && !foreground ? "focus_unavailable" : "session_unavailable")
 }
-running.activate()
+if verifyOnly { finish("ready") }
+AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
 AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-let deadline = Date().addingTimeInterval(3)
+let deadline = Date().addingTimeInterval(4)
+var blocked = "focus_unavailable"
 while Date() < deadline {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
-          let focused = value(application, kAXFocusedWindowAttribute), CFEqual(focused, window),
-          let page = conversation(window, expected), let editor = composer(page),
-          let button = sendButton(page) else {
+          let focused = value(application, kAXFocusedWindowAttribute), CFEqual(focused, window) else {
+        blocked = "focus_unavailable"
+        usleep(100_000)
+        continue
+    }
+    guard let page = conversation(window, expected) else {
+        blocked = "session_unavailable"
+        usleep(100_000)
+        continue
+    }
+    guard let editor = composer(page), let button = sendButton(page) else {
+        blocked = "composer_unavailable"
         usleep(100_000)
         continue
     }
@@ -168,4 +202,4 @@ while Date() < deadline {
     }
     finish("draft_unconfirmed")
 }
-finish("session_unavailable")
+finish(blocked)
