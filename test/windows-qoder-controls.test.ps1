@@ -102,3 +102,86 @@ $routes.Links += New-TaskLink $session
 $duplicates = @(Find-SessionTargets 'shared-window' $session)
 if ($duplicates.Count -ne 2) { throw 'Duplicate target links must remain ambiguous' }
 'Windows same-window routing scenarios passed: 4'
+
+Add-Type -TypeDefinition @'
+using System;
+public static class QoderReplyNative
+{
+    public static IntPtr Foreground;
+    public static bool NormalActivation;
+    public static bool IdleActivation;
+    public static bool Idle;
+    public static int Requests;
+    public static int Retries;
+    public static int Restores;
+    public static IntPtr RootWindow(IntPtr window) { return window; }
+    public static IntPtr GetForegroundWindow() { return Foreground; }
+    public static bool IsForeground(IntPtr window) { return window == Foreground; }
+    public static bool IsIconic(IntPtr window) { return false; }
+    public static bool IsInteractiveDesktop() { return true; }
+    public static bool IsDesktopIdle(uint idle) { return Idle; }
+    public static string WindowIdentity(IntPtr window) { return window.ToString(); }
+    public static bool SetForegroundWindow(IntPtr window)
+    {
+        Requests++;
+        if (NormalActivation) Foreground = window;
+        return NormalActivation;
+    }
+    public static string ActivateIdleWindow(IntPtr target, IntPtr previous, string identity, uint idle)
+    {
+        Retries++;
+        if (!IdleActivation) return "unattended_focus_unavailable";
+        Foreground = target;
+        return "activation_requested";
+    }
+    public static void RestoreForeground(IntPtr target, IntPtr previous, string identity) { Restores++; }
+}
+'@
+function Wait-DesktopIdle([uint32]$MinimumIdle) {
+  if ($MinimumIdle -ne 15000) { throw 'Unexpected idle guard' }
+  return $flow.IdleStatus
+}
+function Wait-WindowForeground([IntPtr]$Handle) { return [QoderReplyNative]::IsForeground($Handle) }
+function Open-SessionPage($Target, [Guid]$Id) {
+  if ($Id -ne $session) { throw 'Wrong initial session' }
+  return 'visible'
+}
+function Get-SessionPage($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
+  if ($Id -eq $session -and !$flow.LostSession) { return 'visible' }
+  return $null
+}
+function Get-Composer($Page) {
+  $flow.ComposerReads++
+  if ($flow.ComposerReads -eq 1) {
+    return @{ Editor = 'editor'; Send = @{ Current = @{ IsEnabled = $false } } }
+  }
+  return $null
+}
+function Get-ControlValue($Element, [switch]$Editor) { return '' }
+
+$target = @{ Window = @{ Current = @{ NativeWindowHandle = 20 } }; Link = $null }
+$idleCases = @(
+  @{ IdleStatus = 'desktop_in_use'; Expected = 'desktop_in_use'; Requests = 0; Retries = 0; Restores = 0 },
+  @{ IdleStatus = 'interactive_desktop_unavailable'; Expected = 'interactive_desktop_unavailable'; Requests = 0; Retries = 0; Restores = 0 },
+  @{ IdleStatus = 'ready'; ActivityResumed = $true; Expected = 'desktop_in_use'; Requests = 0; Retries = 0; Restores = 0 },
+  @{ IdleStatus = 'ready'; LostSession = $true; Expected = 'session_unavailable'; Requests = 1; Retries = 0; Restores = 0 },
+  @{ IdleStatus = 'ready'; NormalActivation = $true; Expected = 'composer_unavailable'; Requests = 1; Retries = 0; Restores = 1 },
+  @{ IdleStatus = 'ready'; IdleActivation = $true; Expected = 'composer_unavailable'; Requests = 1; Retries = 1; Restores = 1 },
+  @{ IdleStatus = 'ready'; Expected = 'unattended_focus_unavailable'; Requests = 1; Retries = 1; Restores = 0 }
+)
+foreach ($case in $idleCases) {
+  $flow = @{ IdleStatus = $case.IdleStatus; LostSession = $case.ContainsKey('LostSession'); ComposerReads = 0 }
+  [QoderReplyNative]::Foreground = [IntPtr]10
+  [QoderReplyNative]::Idle = !$case.ContainsKey('ActivityResumed')
+  [QoderReplyNative]::NormalActivation = $case.ContainsKey('NormalActivation')
+  [QoderReplyNative]::IdleActivation = $case.ContainsKey('IdleActivation')
+  [QoderReplyNative]::Requests = 0
+  [QoderReplyNative]::Retries = 0
+  [QoderReplyNative]::Restores = 0
+  $result = Submit-ExistingSession $target $session 'Unattended test'
+  if ($result -ne $case.Expected -or [QoderReplyNative]::Requests -ne $case.Requests -or
+      [QoderReplyNative]::Retries -ne $case.Retries -or [QoderReplyNative]::Restores -ne $case.Restores) {
+    throw ('Unexpected unattended activation: ' + $result)
+  }
+}
+'Windows unattended activation scenarios passed: ' + $idleCases.Count

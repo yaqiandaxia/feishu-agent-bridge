@@ -134,7 +134,7 @@ function windowsQoderDesktop(env) {
           // Windows may default to Restricted, which blocks -File scripts.
           const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
             '-File', windowsQoderHelper, '-Action', 'Submit', '-SessionId', sessionId]
-          const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 20000, maxBuffer: 4096 },
+          const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 45000, maxBuffer: 4096 },
             (error, stdout) => error ? reject(error) : resolve(stdout.trim()))
           child.stdin?.on('error', () => {})
           child.stdin?.end(prompt, 'utf8')

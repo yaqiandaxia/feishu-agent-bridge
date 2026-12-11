@@ -58,7 +58,7 @@ Mac 安装完成后，为启用的 Agent 安装 Hook。Codex 单独执行 `node 
 
 - Codex 通过本机 `codex queue` 投递。以原桌面对话消费队列为准。
 - macOS 的 Qoder 桌面续办使用 `qoder.replyMode: "desktop"`。执行 `sh scripts/build-macos-qoder-reply.sh`，将数据目录中的 `Qoder Feishu Send.app` 加入 macOS「隐私与安全性 → 辅助功能」，再将 `qoder.desktopApp` 设为该 App 的绝对路径。桥接通过 macOS 打开已授权的 App。助手按会话 ID 选中已有的 Qoder 会话，核对输入框中的消息及发送状态后按回车。结果由原会话的 Hook 回到飞书。应用需运行，用户应先处理原会话中的草稿。
-- Windows 固定使用 Qoder 桌面续办。保持 Qoder 桌面应用打开、当前 Windows 用户已登录且屏幕解锁。同一窗口有多个任务时，桥接按会话 ID 从侧栏切到原任务，等目标会话显示并核对输入框和发送按钮后提交。当 Windows 拒绝前台焦点时，桥接会尝试通过原会话的 UI Automation 控件直接投递。已存在的草稿会保留，原会话 Hook 会将结果回到飞书。可在仓库根目录执行 `.\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <原会话UUID>` 做只读定位检查。
+- Windows 固定使用 Qoder 桌面续办。保持 Qoder 桌面应用打开、当前 Windows 用户已登录且屏幕解锁。同一窗口有多个任务时，桥接按会话 ID 从侧栏切到原任务，等目标会话显示并核对输入框和发送按钮后提交。如果 Qoder 在后台，桥接最多等待 20 秒，确认桌面至少 15 秒没有输入后尝试自动前置。常规前置失败时会在前台窗口和空闲状态均仍匹配的情况下再尝试一次。锁屏、桌面仍有输入或窗口无法自动激活时，飞书会收到原因。原会话 Hook 会将结果回到飞书。可在仓库根目录执行 `.\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <原会话UUID>` 做只读定位检查。
 - macOS 的 Qoder CLI 模式要求本机 CLI 可读取原会话历史且具备模型权限。桌面助手无法投递时，飞书会收到相应原因。
 - Mac 的 Codex `停下` 使用本机停止助手。旧版迁移会复制助手；新装时按需运行 `sh scripts/build-macos-stop.sh`，并请用户在系统设置的「辅助功能」中授权。Windows 的 Codex 中止需要配置 `codex.appServerUrl` 指向实际运行原会话的本机 App Server；未配置时在原桌面端结束。Qoder 在 Mac 上可中止桥接启动的续办，Windows 上请在原客户端结束。只有确认目标轮次已中止，才报告成功。
 

@@ -108,6 +108,24 @@ function Wait-EditorFocus($Editor) {
   return (Test-EditorFocus $Editor)
 }
 
+function Wait-DesktopIdle([uint32]$MinimumIdle) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(20)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    if (![QoderReplyNative]::IsInteractiveDesktop()) { return 'interactive_desktop_unavailable' }
+    if ([QoderReplyNative]::IsDesktopIdle($MinimumIdle)) { return 'ready' }
+    Start-Sleep -Milliseconds 250
+  }
+  return 'desktop_in_use'
+}
+
+function Wait-WindowForeground([IntPtr]$Handle) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(2)
+  while (![QoderReplyNative]::IsForeground($Handle) -and [DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 70
+  }
+  return [QoderReplyNative]::IsForeground($Handle)
+}
+
 function Normalize-Prompt([string]$Text) {
   return $Text.Replace("`r`n", "`n")
 }
@@ -218,87 +236,102 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   $Window = $Target.Window
   $Handle = [QoderReplyNative]::RootWindow([IntPtr]$Window.Current.NativeWindowHandle)
   if ($Handle -eq [IntPtr]::Zero) { return 'session_unavailable' }
+  $minimumIdle = 15000
+  if (![QoderReplyNative]::IsForeground($Handle)) {
+    $idle = Wait-DesktopIdle $minimumIdle
+    if ($idle -ne 'ready') { return $idle }
+  }
+  if (![QoderReplyNative]::IsInteractiveDesktop()) { return 'interactive_desktop_unavailable' }
   $previous = [QoderReplyNative]::RootWindow([QoderReplyNative]::GetForegroundWindow())
-  $submit = {
-  if ([QoderReplyNative]::IsIconic($Handle)) {
-    [void][QoderReplyNative]::ShowWindowAsync($Handle, 9)
-  }
-  [void][QoderReplyNative]::ForceForegroundWindow($Handle)
-  if (![QoderReplyNative]::IsForeground($Handle)) {
-    try { $Window.SetFocus() } catch [InvalidOperationException] {}
-  }
-  $deadline = [DateTime]::UtcNow.AddSeconds(3)
-  while (![QoderReplyNative]::IsForeground($Handle) -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 70
-    [void][QoderReplyNative]::ForceForegroundWindow($Handle)
-  }
-  $page = Open-SessionPage $Target $Id
-  if ($null -eq $page) { return 'session_unavailable' }
-  if (![QoderReplyNative]::IsForeground($Handle)) {
-    return Submit-ThroughControls $Window $Id $Prompt
-  }
-  $composer = Get-Composer $page
-  if ($null -eq $composer) { return 'composer_unavailable' }
-  $initial = Get-ControlValue $composer.Editor -Editor
-  if ($null -eq $initial) { return 'composer_unavailable' }
-  if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
-
-  try { $composer.Editor.SetFocus() } catch [InvalidOperationException] {}
-  if (!(Wait-EditorFocus $composer.Editor) -or ![QoderReplyNative]::IsForeground($Handle)) {
-    return Submit-ThroughControls $Window $Id $Prompt
-  }
-  $sequence = [QoderReplyNative]::GetClipboardSequenceNumber()
+  $previousIdentity = [QoderReplyNative]::WindowIdentity($previous)
+  $heldForeground = $false
   try {
-    $saved = Copy-ClipboardData ([Windows.Forms.Clipboard]::GetDataObject())
-    $content = [Windows.Forms.DataObject]::new()
-    $content.SetData([Windows.Forms.DataFormats]::UnicodeText, $false, $Prompt)
-    # Keep remote prompts out of Windows clipboard history and device sync.
-    $content.SetData('ExcludeClipboardContentFromMonitorProcessing', $false,
-      [IO.MemoryStream]::new([byte[]]@(0, 0, 0, 0)))
-    if ([QoderReplyNative]::GetClipboardSequenceNumber() -ne $sequence) { return 'clipboard_unavailable' }
-    [Windows.Forms.Clipboard]::SetDataObject($content, $true, 3, 20)
-  } catch {
-    return 'clipboard_unavailable'
-  }
-  $owned = [QoderReplyNative]::GetClipboardSequenceNumber()
-  $typed = $false
-  $draft = $null
-  try {
-    if (!(Test-EditorFocus $composer.Editor) -or
-        [QoderReplyNative]::GetClipboardSequenceNumber() -ne $owned -or
-        ![QoderReplyNative]::SendShortcut($Handle, $true)) { return 'draft_unconfirmed' }
-    for ($i = 0; $i -lt 24; $i++) {
-      $page = Get-SessionPage $Window $Id
-      if ($null -eq $page -or ![QoderReplyNative]::IsForeground($Handle)) { return 'draft_unconfirmed' }
-      $draft = Get-Composer $page
-      $value = if ($draft) { Get-ControlValue $draft.Editor -Editor } else { $null }
-      if ($null -ne $value -and (Normalize-Prompt $value) -ceq (Normalize-Prompt $Prompt) -and
-          $draft.Send.Current.IsEnabled -and (Test-EditorFocus $draft.Editor)) {
-        $typed = $true
-        break
-      }
-      Start-Sleep -Milliseconds 65
+    if ([QoderReplyNative]::IsIconic($Handle)) {
+      [void][QoderReplyNative]::ShowWindowAsync($Handle, 9)
+      $heldForeground = [QoderReplyNative]::IsForeground($Handle)
     }
-  } finally {
-    Restore-Clipboard $saved $owned
-  }
-  if (!$typed) { return 'draft_unconfirmed' }
+    $page = Open-SessionPage $Target $Id
+    if ($null -eq $page) { return 'session_unavailable' }
+    $composer = Get-Composer $page
+    if ($null -eq $composer) { return 'composer_unavailable' }
+    $initial = Get-ControlValue $composer.Editor -Editor
+    if ($null -eq $initial) { return 'composer_unavailable' }
+    if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
 
-  # Reacquire the existing page and compare its focused draft before pressing Enter once.
-  $page = Get-SessionPage $Window $Id
-  if ($null -eq $page) { return 'draft_unconfirmed' }
-  $draft = Get-Composer $page
-  if ($null -eq $draft -or !$draft.Send.Current.IsEnabled -or !(Test-EditorFocus $draft.Editor) -or
-      (Normalize-Prompt (Get-ControlValue $draft.Editor -Editor)) -cne (Normalize-Prompt $Prompt)) {
-    return 'draft_unconfirmed'
-  }
-  if (![QoderReplyNative]::SendShortcut($Handle, $false)) { return 'send_unconfirmed' }
-  return Confirm-DesktopSubmission $Window $Id
-  }
-  try { & $submit } finally {
-    # Hand the desktop back to whatever the user was doing before the reply.
-    if ($previous -ne [IntPtr]::Zero -and $previous -ne $Handle) {
-      [void][QoderReplyNative]::ForceForegroundWindow($previous)
+    if (![QoderReplyNative]::IsForeground($Handle)) {
+      if (![QoderReplyNative]::IsInteractiveDesktop()) { return 'interactive_desktop_unavailable' }
+      if (![QoderReplyNative]::IsDesktopIdle($minimumIdle)) { return 'desktop_in_use' }
+      [void][QoderReplyNative]::SetForegroundWindow($Handle)
+      if (!(Wait-WindowForeground $Handle)) {
+        if ($null -eq (Get-SessionPage $Window $Id)) { return 'session_unavailable' }
+        $activation = [QoderReplyNative]::ActivateIdleWindow($Handle, $previous, $previousIdentity, $minimumIdle)
+        if ($activation -ne 'activation_requested') { return $activation }
+        if (!(Wait-WindowForeground $Handle)) { return 'unattended_focus_unavailable' }
+      }
+    }
+    $heldForeground = $true
+    $page = Get-SessionPage $Window $Id
+    if ($null -eq $page) { return 'session_unavailable' }
+    $composer = Get-Composer $page
+    if ($null -eq $composer) { return 'composer_unavailable' }
+    $initial = Get-ControlValue $composer.Editor -Editor
+    if ($null -eq $initial) { return 'composer_unavailable' }
+    if ($initial.Length -ne 0 -or $composer.Send.Current.IsEnabled) { return 'draft_exists' }
+
+    try { $composer.Editor.SetFocus() } catch [InvalidOperationException] {}
+    if (!(Wait-EditorFocus $composer.Editor) -or ![QoderReplyNative]::IsForeground($Handle)) {
+      return Submit-ThroughControls $Window $Id $Prompt
+    }
+    $sequence = [QoderReplyNative]::GetClipboardSequenceNumber()
+    try {
+      $saved = Copy-ClipboardData ([Windows.Forms.Clipboard]::GetDataObject())
+      $content = [Windows.Forms.DataObject]::new()
+      $content.SetData([Windows.Forms.DataFormats]::UnicodeText, $false, $Prompt)
+      # Keep remote prompts out of Windows clipboard history and device sync.
+      $content.SetData('ExcludeClipboardContentFromMonitorProcessing', $false,
+        [IO.MemoryStream]::new([byte[]]@(0, 0, 0, 0)))
+      if ([QoderReplyNative]::GetClipboardSequenceNumber() -ne $sequence) { return 'clipboard_unavailable' }
+      [Windows.Forms.Clipboard]::SetDataObject($content, $true, 3, 20)
+    } catch {
+      return 'clipboard_unavailable'
+    }
+    $owned = [QoderReplyNative]::GetClipboardSequenceNumber()
+    $typed = $false
+    $draft = $null
+    try {
+      if (!(Test-EditorFocus $composer.Editor) -or
+          [QoderReplyNative]::GetClipboardSequenceNumber() -ne $owned -or
+          ![QoderReplyNative]::SendShortcut($Handle, $true)) { return 'draft_unconfirmed' }
+      for ($i = 0; $i -lt 24; $i++) {
+        $page = Get-SessionPage $Window $Id
+        if ($null -eq $page -or ![QoderReplyNative]::IsForeground($Handle)) { return 'draft_unconfirmed' }
+        $draft = Get-Composer $page
+        $value = if ($draft) { Get-ControlValue $draft.Editor -Editor } else { $null }
+        if ($null -ne $value -and (Normalize-Prompt $value) -ceq (Normalize-Prompt $Prompt) -and
+            $draft.Send.Current.IsEnabled -and (Test-EditorFocus $draft.Editor)) {
+          $typed = $true
+          break
+        }
+        Start-Sleep -Milliseconds 65
+      }
+    } finally {
+      Restore-Clipboard $saved $owned
+    }
+    if (!$typed) { return 'draft_unconfirmed' }
+
+    # Reacquire the existing page and compare its focused draft before pressing Enter once.
+    $page = Get-SessionPage $Window $Id
+    if ($null -eq $page) { return 'draft_unconfirmed' }
+    $draft = Get-Composer $page
+    if ($null -eq $draft -or !$draft.Send.Current.IsEnabled -or !(Test-EditorFocus $draft.Editor) -or
+        (Normalize-Prompt (Get-ControlValue $draft.Editor -Editor)) -cne (Normalize-Prompt $Prompt)) {
+      return 'draft_unconfirmed'
+    }
+    if (![QoderReplyNative]::SendShortcut($Handle, $false)) { return 'send_unconfirmed' }
+    return Confirm-DesktopSubmission $Window $Id
+  } finally {
+    if ($heldForeground) {
+      [QoderReplyNative]::RestoreForeground($Handle, $previous, $previousIdentity)
     }
   }
 }
@@ -316,10 +349,8 @@ public static class QoderReplyNative
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr window);
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool fAttach);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr processId);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInputInfo input);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
@@ -330,6 +361,8 @@ public static class QoderReplyNative
     private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder text, uint size, out uint needed);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] input, int size);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo { public uint Size, Time; }
     [StructLayout(LayoutKind.Sequential)]
     private struct Input { public uint Kind; public InputData Data; }
     [StructLayout(LayoutKind.Explicit)]
@@ -370,41 +403,53 @@ public static class QoderReplyNative
         return root != IntPtr.Zero && RootWindow(GetForegroundWindow()) == root;
     }
 
-    private static DateTime lastUnlock = DateTime.MinValue;
-
-    // A background process is denied activation even when attached to the
-    // foreground thread; a synthetic Alt marks this input queue as active so
-    // SetForegroundWindow is allowed.
-    private static void UnlockForeground()
+    public static bool IsDesktopIdle(uint minimumIdle)
     {
-        if ((DateTime.UtcNow - lastUnlock).TotalMilliseconds < 300) return;
-        lastUnlock = DateTime.UtcNow;
-        Input[] keys = new[] { Key(0x12, false), Key(0x12, true) };
-        SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input)));
+        var sample = new LastInputInfo { Size = (uint)Marshal.SizeOf(typeof(LastInputInfo)) };
+        if (!GetLastInputInfo(ref sample)) return false;
+        uint elapsed = unchecked((uint)Environment.TickCount - sample.Time);
+        return elapsed >= minimumIdle && elapsed <= Int32.MaxValue;
     }
 
-    public static bool ForceForegroundWindow(IntPtr window)
+    public static string WindowIdentity(IntPtr window)
     {
-        if (IsForeground(window)) return true;
-        IntPtr foreground = GetForegroundWindow();
-        uint foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, IntPtr.Zero);
-        uint currentThread = GetCurrentThreadId();
-        bool attached = foregroundThread != 0 && foregroundThread != currentThread &&
-            AttachThreadInput(foregroundThread, currentThread, true);
-        try
+        if (window == IntPtr.Zero) return null;
+        uint processId;
+        uint threadId = GetWindowThreadProcessId(window, out processId);
+        return threadId == 0 ? null : processId + ":" + threadId;
+    }
+
+    public static string ActivateIdleWindow(IntPtr target, IntPtr expectedForeground, string expectedIdentity, uint minimumIdle)
+    {
+        if (!IsInteractiveDesktop()) return "interactive_desktop_unavailable";
+        if (IsForeground(target)) return "activation_requested";
+        for (int key = 1; key < 255; key++)
+            if (GetAsyncKeyState(key) < 0) return "desktop_in_use";
+        if (!IsDesktopIdle(minimumIdle) || !IsForeground(expectedForeground) ||
+            String.IsNullOrEmpty(expectedIdentity) || WindowIdentity(expectedForeground) != expectedIdentity)
+            return "desktop_in_use";
+
+        // Make one activation attempt using the Alt input already used by the Windows bridge.
+        Input[] keys = new[] { Key(0x12, false), Key(0x12, true) };
+        int inputSize = Marshal.SizeOf(typeof(Input));
+        uint inserted = SendInput((uint)keys.Length, keys, inputSize);
+        if (inserted != keys.Length)
         {
-            if (SetForegroundWindow(window)) { }
-            BringWindowToTop(window);
-            SetForegroundWindow(window);
+            if (inserted == 1 && IsInteractiveDesktop() && IsForeground(expectedForeground))
+                SendInput(1, new[] { Key(0x12, true) }, inputSize);
+            return "unattended_focus_unavailable";
         }
-        finally
-        {
-            if (attached) AttachThreadInput(foregroundThread, currentThread, false);
-        }
-        if (IsForeground(window)) return true;
-        UnlockForeground();
-        SetForegroundWindow(window);
-        return IsForeground(window);
+        if (!IsInteractiveDesktop() || !IsForeground(expectedForeground))
+            return "desktop_in_use";
+        return SetForegroundWindow(target) ? "activation_requested" : "unattended_focus_unavailable";
+    }
+
+    public static void RestoreForeground(IntPtr target, IntPtr previous, string previousIdentity)
+    {
+        if (target == previous || String.IsNullOrEmpty(previousIdentity) ||
+            !IsInteractiveDesktop() || WindowIdentity(previous) != previousIdentity ||
+            !IsForeground(target)) return;
+        SetForegroundWindow(previous);
     }
 
     public static bool SendShortcut(IntPtr window, bool paste)

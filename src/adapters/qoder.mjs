@@ -171,6 +171,8 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       accessibility_unavailable: 'Qoder 桌面助手需要 macOS 辅助功能授权。',
       interactive_desktop_unavailable: 'Windows 桌面处于锁屏或不可交互状态。请登录或解锁后重试。',
       desktop_busy: 'Windows 桌面正在投递另一条回复，请稍后重试。',
+      desktop_in_use: 'Windows 桌面近期仍有输入，本次回复尚未发送。请在桌面空闲后再试。',
+      unattended_focus_unavailable: '已核对原 Qoder 会话，但 Windows 未允许助手自动激活原窗口，本次回复尚未发送。',
       clipboard_unavailable: 'Windows 剪贴板当前不可用，原会话草稿已保留。',
       background_input_unavailable: '已核对原 Qoder 会话，但当前客户端未提供可用的后台输入控件。',
       desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
