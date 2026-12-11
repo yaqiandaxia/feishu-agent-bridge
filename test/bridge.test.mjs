@@ -234,11 +234,13 @@ test('Windows 桌面助手使用 PowerShell 传入原会话 ID，串行处理私
     '#!/usr/bin/env node',
     'const assert = require("node:assert/strict")',
     'const {readFileSync} = require("node:fs")',
-    'const [logo, profile, interactive, apartment, policy, policyValue, file, helper, action, mode, session, id] = process.argv.slice(2)',
-    'assert.deepEqual([logo,profile,interactive,apartment,policy,policyValue,file,action,mode,session,id],',
-    '  ["-NoLogo","-NoProfile","-NonInteractive","-STA","-ExecutionPolicy","Bypass","-File","-Action","Submit","-SessionId",' + JSON.stringify(qoderId) + '])',
+    'const [logo, profile, interactive, apartment, file, helper, action, mode, session, id] = process.argv.slice(2)',
+    'assert.deepEqual([logo,profile,interactive,apartment,file,action,mode,session,id],',
+    '  ["-NoLogo","-NoProfile","-NonInteractive","-STA","-File","-Action","Submit","-SessionId",' + JSON.stringify(qoderId) + '])',
     'assert.ok(helper.endsWith("/platform/windows/qoder-reply.ps1"))',
-    'assert.equal(readFileSync(0,"utf8"), ' + JSON.stringify(prompt) + ')',
+    'const input = readFileSync(0,"utf8")',
+    'if (input === "policy probe") { console.error("PSSecurityException"); process.exit(1) }',
+    'assert.equal(input, ' + JSON.stringify(prompt) + ')',
     'console.log("submitted")',
   ].join('\n'), { mode: 0o755 })
   const runtime = createRuntime({ qoder: { replyMode: 'cli', command: ['legacy.cmd'] } }, root, {
@@ -248,6 +250,7 @@ test('Windows 桌面助手使用 PowerShell 传入原会话 ID，串行处理私
   const first = runtime.qoderDesktop.submit(qoderId, prompt)
   assert.equal(await runtime.qoderDesktop.submit(qoderId, 'second'), 'desktop_busy')
   assert.equal(await first, 'submitted')
+  assert.equal(await runtime.qoderDesktop.submit(qoderId, 'policy probe'), 'desktop_policy_blocked')
 })
 
 test('macOS 使用 npm 包中的可执行文件，必要时沿用启动器', { skip: process.platform === 'win32' }, (t) => {

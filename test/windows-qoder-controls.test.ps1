@@ -102,3 +102,64 @@ $routes.Links += New-TaskLink $session
 $duplicates = @(Find-SessionTargets 'shared-window' $session)
 if ($duplicates.Count -ne 2) { throw 'Duplicate target links must remain ambiguous' }
 'Windows same-window routing scenarios passed: 4'
+
+Add-Type -TypeDefinition @'
+using System;
+public static class QoderReplyNative
+{
+    public static IntPtr Foreground;
+    public static bool AllowActivation;
+    public static int Restores;
+    public static IntPtr RootWindow(IntPtr window) { return window; }
+    public static IntPtr GetForegroundWindow() { return Foreground; }
+    public static string WindowIdentity(IntPtr window) { return window.ToString(); }
+    public static bool IsIconic(IntPtr window) { return false; }
+    public static bool IsForeground(IntPtr window) { return Foreground == window; }
+    public static bool SetForegroundWindow(IntPtr window)
+    {
+        if (AllowActivation) Foreground = window;
+        return AllowActivation;
+    }
+    public static void RestoreForeground(IntPtr target, IntPtr previous, string previousIdentity)
+    {
+        Restores++;
+    }
+}
+'@
+function Wait-WindowForeground([IntPtr]$Handle) { return [QoderReplyNative]::IsForeground($Handle) }
+function Request-QoderActivation([IntPtr]$Handle, [Guid]$Id) {
+  $activation.Prompts++
+  [QoderReplyNative]::AllowActivation = $activation.ActivatesAfterPrompt
+  return $activation.Confirmed
+}
+function Open-SessionPage($Target, [Guid]$Id) {
+  if ($Id -ne $session) { throw 'Wrong session opened' }
+  $activation.Pages++
+  return $null
+}
+
+$window = [PSCustomObject]@{ Current = @{ NativeWindowHandle = 20 } }
+$window | Add-Member -MemberType ScriptMethod -Name SetFocus -Value {}
+$focusCases = @(
+  @{ Confirmed = $false; ActivatesAfterPrompt = $false; Auto = $false
+     Expected = 'activation_not_confirmed'; Prompts = 1; Pages = 0; Restores = 0 },
+  @{ Confirmed = $true; ActivatesAfterPrompt = $false; Auto = $false
+     Expected = 'focus_unavailable'; Prompts = 1; Pages = 0; Restores = 0 },
+  @{ Confirmed = $true; ActivatesAfterPrompt = $true; Auto = $false
+     Expected = 'session_unavailable'; Prompts = 1; Pages = 1; Restores = 0 },
+  @{ Confirmed = $false; ActivatesAfterPrompt = $false; Auto = $true
+     Expected = 'session_unavailable'; Prompts = 0; Pages = 1; Restores = 1 }
+)
+foreach ($case in $focusCases) {
+  $activation = @{ Confirmed = $case.Confirmed; ActivatesAfterPrompt = $case.ActivatesAfterPrompt
+    Prompts = 0; Pages = 0 }
+  [QoderReplyNative]::Foreground = [IntPtr]10
+  [QoderReplyNative]::AllowActivation = $case.Auto
+  [QoderReplyNative]::Restores = 0
+  $result = Submit-ExistingSession @{ Window = $window; Link = $null } $session 'Resume test'
+  if ($result -ne $case.Expected -or $activation.Prompts -ne $case.Prompts -or
+      $activation.Pages -ne $case.Pages -or [QoderReplyNative]::Restores -ne $case.Restores) {
+    throw ('Unexpected activation behavior: ' + $result)
+  }
+}
+'Windows foreground confirmation scenarios passed: ' + $focusCases.Count

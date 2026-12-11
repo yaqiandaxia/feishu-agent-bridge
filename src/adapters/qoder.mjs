@@ -172,6 +172,8 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       interactive_desktop_unavailable: 'Windows 桌面处于锁屏或不可交互状态。请登录或解锁后重试。',
       desktop_busy: 'Windows 桌面正在投递另一条回复，请稍后重试。',
       clipboard_unavailable: 'Windows 剪贴板当前不可用，原会话草稿已保留。',
+      activation_not_confirmed: 'Windows 未收到桌面确认，本次回复尚未发送。可重新引用原通知回复。',
+      desktop_policy_blocked: 'Windows PowerShell 执行策略阻止了桥接助手启动。请按本机或组织策略部署该助手。',
       background_input_unavailable: '已核对原 Qoder 会话，但当前客户端未提供可用的后台输入控件。',
       desktop_unavailable: '请先打开并登录 Qoder 桌面端。',
       session_unavailable: '桌面端未找到可核对的原会话。请在 Qoder 打开原会话。',

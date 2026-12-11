@@ -131,11 +131,13 @@ function windowsQoderDesktop(env) {
       busy = true
       try {
         return await new Promise((resolve, reject) => {
-          // Windows may default to Restricted, which blocks -File scripts.
-          const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
-            '-File', windowsQoderHelper, '-Action', 'Submit', '-SessionId', sessionId]
-          const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 20000, maxBuffer: 4096 },
-            (error, stdout) => error ? reject(error) : resolve(stdout.trim()))
+          const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-File', windowsQoderHelper,
+            '-Action', 'Submit', '-SessionId', sessionId]
+          const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 50000, maxBuffer: 4096 },
+            (error, stdout, stderr) => {
+              if (error && /\bPSSecurityException\b/.test(stderr)) return resolve('desktop_policy_blocked')
+              return error ? reject(error) : resolve(stdout.trim())
+            })
           child.stdin?.on('error', () => {})
           child.stdin?.end(prompt, 'utf8')
         })
