@@ -59,7 +59,14 @@ function fixture(platform = 'darwin', qoderResult = { session_id: qoderId, resul
       calls.qoder.push({args, options})
       const child = new EventEmitter()
       child.stdout = new PassThrough()
-      queueMicrotask(() => {
+      child.exitCode = null
+      child.kill = (signal) => {
+        calls.qoder.at(-1).signal = signal
+        child.exitCode = 1
+        queueMicrotask(() => child.emit('close', 1))
+        return true
+      }
+      if (!desktop?.hang) queueMicrotask(() => {
         child.stdout.end(JSON.stringify(qoderResult))
         child.exitCode = 0
         child.emit('close',0)
@@ -166,13 +173,13 @@ test('Qoder 续办失败回帖列出目标和 CLI 返回的会话 ID', async (t)
   }
 })
 
-test('Windows 桌面续办按原会话的 Hook 绑定飞书回复，忽略旧 CLI 模式', async () => {
+test('Windows 桌面续办按原会话的 Hook 绑定飞书回复', async () => {
   const submitted = []
   const command = { async submit(sessionId, prompt) {
     submitted.push({ sessionId, prompt })
     return 'submitted'
   } }
-  const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('win32', undefined, { command, mode:'cli' })
+  const { bridge, store, enqueue, calls, event, qcwd, transcript } = fixture('win32', undefined, { command, mode:'desktop' })
   const hook = (input) => recordHook(store.db, 'qoder', hookNormalizers.get('qoder')({
     session_id:qoderId, cwd:qcwd, transcript_path:transcript, ...input,
   }))
@@ -204,7 +211,7 @@ test('Windows 桌面续办按原会话的 Hook 绑定飞书回复，忽略旧 CL
 })
 
 test('Windows 桌面助手不可用时拒绝续办，没有回退到 CLI', async () => {
-  const { bridge, store, enqueue, calls, event } = fixture('win32', undefined, { mode:'cli' })
+  const { bridge, store, enqueue, calls, event } = fixture('win32', undefined, { mode:'desktop' })
   try {
     enqueue('Stop', '桌面首条回复')
     await bridge.tick()
@@ -212,6 +219,39 @@ test('Windows 桌面助手不可用时拒绝续办，没有回退到 CLI', async
     await bridge.onReply(event('om_nohelper', '测试', 'om_qroot'))
     assert.equal(calls.qoder.length, 0)
     assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_nohelper').status, 'qoder_desktop_unavailable')
+  } finally {
+    store.db.close()
+  }
+})
+
+test('Windows CLI 模式续办原会话，并中止桥接启动的进程', async () => {
+  const submitted = []
+  const command = { async submit(sessionId, prompt) {
+    submitted.push({ sessionId, prompt })
+    return 'submitted'
+  } }
+  const { bridge, store, enqueue, calls, event } = fixture('win32', undefined, { command, mode:'cli', hang:true })
+  try {
+    enqueue('UserPromptSubmit')
+    enqueue('Stop', 'CLI 首条回复')
+    await bridge.tick()
+    store.sql('UPDATE notifications SET message_id=?,chat_id=? WHERE thread_id=?', 'om_qroot', chat, 'qoder:'+qoderId)
+    const pending = bridge.onReply(event('om_qcli', '原会话继续', 'om_qroot'))
+    for (let attempt = 0; calls.qoder.length === 0 && attempt < 20; attempt++) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(calls.qoder.length, 1)
+    assert.equal(calls.qoder[0].args[0], '--resume')
+    assert.equal(calls.qoder[0].args[1], qoderId)
+    assert.equal(calls.qoder[0].options.env.QODER_FEISHU_MANAGED, '1')
+    assert.deepEqual(submitted, [])
+    await bridge.onReply(event('om_qstop', '停下', 'om_qroot'))
+    await pending
+    assert.equal(calls.qoder[0].signal, 'SIGINT')
+    assert.equal(store.one('SELECT status FROM replies WHERE message_id=?','om_qstop').status, 'qoder_stopped')
+    const reply = calls.lark.find((args) => args.includes('+messages-reply') && args.includes('om_qstop'))
+    const body = JSON.parse(reply[reply.indexOf('--content') + 1]).zh_cn.content[0][0].text
+    assert.match(body, /已停止当前 Qoder 续办/)
   } finally {
     store.db.close()
   }
@@ -241,7 +281,7 @@ test('Windows 桌面助手使用 PowerShell 传入原会话 ID，串行处理私
     'assert.equal(readFileSync(0,"utf8"), ' + JSON.stringify(prompt) + ')',
     'console.log("submitted")',
   ].join('\n'), { mode: 0o755 })
-  const runtime = createRuntime({ qoder: { replyMode: 'cli', command: ['legacy.cmd'] } }, root, {
+  const runtime = createRuntime({ qoder: { replyMode: 'desktop', command: ['legacy.cmd'] } }, root, {
     platform: 'win32', env: { SystemRoot: root }, home: root,
   })
   assert.equal(runtime.qoder, null)
@@ -273,6 +313,24 @@ test('macOS 使用 npm 包中的可执行文件，必要时沿用启动器', { s
   rmSync(launcher)
   writeFileSync(launcher, '', { mode: 0o755 })
   assert.deepEqual(resolveLarkCommand({}, 'darwin', env), [launcher])
+})
+
+test('Windows CLI 模式运行 qodercli.exe，桌面模式不启动 CLI', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'qoder-cli-windows-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const bin = join(root, '.local', 'bin')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(bin, 'qodercli.exe'), '#!/usr/bin/env node\nconsole.log("qodercli 1.2.3")\n', { mode: 0o755 })
+  const runtime = createRuntime({ qoder: { replyMode: 'cli' } }, root, {
+    platform: 'win32', env: { PATH: '', SystemRoot: root }, home: root,
+  })
+  const version = await runtime.qoder.run(['--version'], { timeout: 6000, maxBuffer: 4096 })
+  assert.match(version.stdout, /qodercli 1\.2\.3/)
+  assert.throws(() => createRuntime({ qoder: { replyMode: 'cli', command: ['qoder.cmd'] } }, root, {
+    platform: 'win32', env: { SystemRoot: root }, home: root,
+  }), /\.exe/)
+  const desktop = createRuntime({}, root, { platform: 'win32', env: { SystemRoot: root }, home: root })
+  assert.equal(desktop.qoder, null)
 })
 
 test('Windows 优先使用 npm 包内的原生程序，保留启动器的更新恢复', (t) => {

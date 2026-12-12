@@ -116,6 +116,7 @@ function qoderDesktopApplication(app) {
 }
 
 export function qoderUsesDesktop(config, platform) {
+  if (config?.qoder?.replyMode === 'cli') return false
   return platform === 'win32' || config?.qoder?.replyMode === 'desktop'
 }
 
@@ -155,10 +156,11 @@ export function createRuntime(config, state, options = {}) {
   const appCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
   const codex = config.codex?.command || [!windows && existsSync(appCodex) ? appCodex :
     searchPath(windows ? ['codex.exe'] : ['codex'], env) || (windows ? 'codex.exe' : 'codex')]
-  const installedQoder = join(home, '.local', 'bin', 'qodercli')
+  const qoderNames = windows ? ['qodercli.exe', 'qoder.exe'] : ['qodercli', 'qoder']
+  const installedQoder = join(home, '.local', 'bin', qoderNames[0])
   const desktopMode = qoderUsesDesktop(config, platform)
   const qoder = desktopMode ? null : command(config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
-    searchPath(['qodercli', 'qoder'], env) || 'qoder'], platform)
+    searchPath(qoderNames, env) || (windows ? 'qodercli.exe' : 'qoder')], platform)
   const desktopApp = config.qoder?.desktopApp
   const qoderDesktop = windows ? windowsQoderDesktop(env) :
     platform === 'darwin' && typeof desktopApp === 'string' && isAbsolute(desktopApp)

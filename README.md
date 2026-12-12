@@ -2,7 +2,7 @@
 
 桥接服务将 Codex 和 Qoder 的任务结果发送到飞书私聊。用户可以在飞书回复通知，让原会话继续执行。原会话的结果会回到同一条飞书消息的详情中。
 
-[日常操作](#日常操作) · [安装桥接](#安装桥接) · [桌面续办条件](#桌面续办条件)
+[日常操作](#日常操作) · [安装桥接](#安装桥接) · [续办条件](#续办条件)
 
 ## 日常操作
 
@@ -51,7 +51,7 @@ OK 表情表示桥接服务已接收回复。原会话执行后的结果会回�
 | macOS Codex 桌面端 | 给 `Codex Feishu Stop.app` 授权后，在飞书发送 `停下`。 |
 | Windows Codex 桌面端 | 将 `codex.appServerUrl` 配置为运行原会话的本机 App Server 后，在飞书发送 `停下`。 |
 | macOS 或 Windows Qoder 桌面端 | 在原 Qoder 会话中点「停止」。 |
-| macOS Qoder CLI 模式 | 对桥接服务启动的续办，在飞书发送 `停下`。 |
+| macOS 或 Windows Qoder CLI 模式 | 对桥接服务启动的续办，在飞书发送 `停下`。 |
 
 如果 Codex 的远程中止条件未满足，请在原 Codex 会话中点「停止」。
 
@@ -133,9 +133,9 @@ Start-ScheduledTask -TaskName 'Feishu Agent Bridge'
 | macOS | `~/.feishu-agent-bridge` |
 | Windows | `%LOCALAPPDATA%\FeishuAgentBridge` |
 
-如果使用 Codex，请运行 `codex --version`。如果在 Windows 上使用 Qoder，请登录 Qoder 桌面应用。如果在 macOS 上使用 Qoder CLI 模式，请运行 `qoder --version` 或 `qodercli --version`。
+如果使用 Codex，请运行 `codex --version`。如果使用 Qoder 桌面端，请登录 Qoder 桌面应用。如果使用 Qoder CLI，请运行 `qodercli --version` 或 `qoder --version`。Windows 默认使用桌面端；要改用 CLI，把 `qoder.replyMode` 设为 `cli`。
 
-安装缺少的工具。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder Windows 安装](https://docs.qoder.com/qoder/install-windows)
+安装缺少的工具。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder Windows 安装](https://docs.qoder.com/qoder/install-windows) · [Qoder CLI 安装](https://docs.qoder.com/zh/cli/installation)
 
 ### 配置飞书
 
@@ -231,13 +231,13 @@ macOS 的数据目录还包含 `bridge.err`。Windows 的任务计划程序显�
 | --- | --- |
 | 飞书 CLI | `lark.command` |
 | Codex | `codex.command` |
-| macOS Qoder CLI | `qoder.command` |
+| Qoder CLI | `qoder.command` |
 
-命令数组的第一项是可执行文件。固定参数放在可执行文件后。Windows 的飞书和 Codex 命令使用 `.exe`，或使用 `node.exe` 加 JavaScript 入口。
+命令数组的第一项是可执行文件。固定参数放在可执行文件后。Windows 的飞书、Codex 和 Qoder CLI 使用 `.exe`，或使用 `node.exe` 加 JavaScript 入口。Qoder CLI 默认查找 `%USERPROFILE%\.local\bin\qodercli.exe`，再查找 PATH 中的 `qodercli.exe` 和 `qoder.exe`。
 
 如果需要改变会话数据目录，请设置 `codex.home` 或 `qoder.home`。如果需要改变桥接数据目录，请设置 `FEISHU_BRIDGE_HOME`，或使用 `--state <目录>`。后台任务和 Hook 必须使用同一个桥接数据目录。
 
-## 桌面续办条件
+## 续办条件
 
 ### Codex
 
@@ -260,7 +260,7 @@ macOS 的数据目录还包含 `bridge.err`。Windows 的任务计划程序显�
 2. 保持 Qoder 桌面应用运行。
 3. 保持 Windows 屏幕解锁。
 
-Windows 使用 Qoder 桌面端续办。一个窗口有多个会话时，助手按会话 ID 从侧栏切到原会话。助手确认原会话已显示后才发送。
+未将 `qoder.replyMode` 设为 `cli` 时，Windows 使用 Qoder 桌面端续办。一个窗口有多个会话时，助手按会话 ID 从侧栏切到原会话。助手确认原会话已显示后才发送。
 
 如果 Qoder 在后台，桥接最多等待 20 秒。桌面连续 15 秒无输入后，桥接尝试自动前置原窗口。常规前置失败时，桥接重新核对前台窗口和空闲状态。两项都匹配时，桥接再尝试一次。无法投递时，飞书会收到原因。
 
@@ -270,9 +270,27 @@ Windows 使用 Qoder 桌面端续办。一个窗口有多个会话时，助手�
 .\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <会话UUID>
 ```
 
-### macOS Qoder CLI 模式
+### Qoder CLI 模式
 
-Qoder CLI 必须能读取原会话历史。Qoder 账号必须有权使用所选模型。如果助手无法投递，飞书会收到原因。
+macOS 默认使用 Qoder CLI。Windows 默认使用桌面端。要在 Windows 上改用 CLI，按以下步骤配置。
+
+1. 安装 Qoder CLI 的原生程序。[Qoder CLI 安装](https://docs.qoder.com/zh/cli/installation)
+2. 在 Windows 上运行 `where.exe qodercli`，再运行 `qodercli --version`。确认命令来自 `qodercli.exe`。
+3. 打开数据目录中的 `config.json`。
+4. 在已有配置中设置 `qoder.replyMode`。保留 `owner`、`agents` 和其他字段。如果已有 `qoder` 对象，只加入 `replyMode`。
+
+```json
+"qoder": {
+  "replyMode": "cli"
+}
+```
+
+5. 重启桥接服务。参见[停止或启动桥接服务](#停止或启动桥接服务)。
+6. 在仓库目录运行 `npm run doctor`。确认输出包含 Qoder CLI 的版本号。
+
+CLI 必须能读取原会话历史，且账号可以使用所选模型。桥接服务执行 `qodercli --resume <会话ID> --print`。结果从 CLI 的标准输出回到飞书。原会话没有 CLI 历史时，飞书会收到原因。
+
+对桥接服务启动的续办，在飞书发送 `停下`。Windows 会结束对应的 `qodercli.exe` 及其子进程。macOS 向该进程发送中断信号。已在原 Qoder 客户端中运行的轮次，仍要在原客户端停止。
 
 ## 新增 Agent
 

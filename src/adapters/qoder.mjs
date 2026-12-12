@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { closeSync, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { basename, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -8,6 +9,19 @@ import { qoderUsesDesktop } from '../runtime.mjs'
 const matches = (value) => /^qoder:[a-zA-Z0-9_-]{8,128}$/.test(value)
 const parseReference = (value) => matches(value) ? value : null
 const title = (notice) => 'Qoder · ' + basename(notice.cwd)
+
+function interruptChild(child) {
+  if (child.exitCode != null) return false
+  // Windows CLI hosts spawn helper processes. End the tree, then wait for the child to exit.
+  if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+    const root = process.env.SystemRoot || process.env.WINDIR
+    const taskkill = root ? join(root, 'System32', 'taskkill.exe') : 'taskkill.exe'
+    const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    killer.unref()
+    return true
+  }
+  return child.kill?.('SIGINT') === true
+}
 
 export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, platform, store, publish, setPushPreference, send, log }) {
   const { sql, one, all, db } = store
@@ -201,7 +215,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
         await respond(session.active ? '该轮在原 Qoder 客户端运行，请在那里停止。' : '当前没有正在执行的飞书续办。')
         return
       }
-      if (running.child.exitCode !== null || !running.child.kill('SIGINT')) {
+      if (!interruptChild(running.child)) {
         update('qoder_stop_unconfirmed')
         await respond('暂未确认 Qoder 已停止。')
         return
@@ -241,7 +255,7 @@ export function createQoderAdapter({ config, qoder, qoderDesktop, qoderHome, pla
       if (Buffer.byteLength(output) > 8 * 1024 * 1024) {
         oversized = true
         output = ''
-        child.kill('SIGINT')
+        interruptChild(child)
       }
     })
     let finish
