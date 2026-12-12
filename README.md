@@ -1,67 +1,293 @@
 # Agent Feishu Bridge
 
-一个本地程序同时接收 Codex 和 Qoder 的事件，通过飞书私聊推送结果。引用结果或在对应消息详情里直接回复，指令会进入原会话。两个 Agent 共用飞书收发、OK 表情、图片和按会话控制推送；续办和中止由各自的适配器处理。
+桥接服务将 Codex 和 Qoder 的任务结果发送到飞书私聊。用户可以在飞书回复通知，让原会话继续执行。原会话的结果会回到同一条飞书消息的详情中。
 
-## 交给本地 Agent 安装
+[日常操作](#日常操作) · [安装桥接](#安装桥接) · [桌面续办条件](#桌面续办条件)
 
-在要安装的 Mac 或 Windows 上，向已打开的本地 Agent 发送下面这句话：
+## 日常操作
 
-> 请克隆 `https://github.com/yaqiandaxia/feishu-agent-bridge.git`，按 README 的「本地 Agent 执行步骤」在这台电脑上安装并联调飞书桥接。优先复用这台电脑已登录的 Agent 和已有飞书应用。需要扫码、应用权限或 Hook 信任时，提示我完成对应授权，然后继续安装。
+### 从飞书继续原会话
 
-## 本地 Agent 执行步骤
+1. 打开你与桥接机器人的飞书私聊。
+2. 找到原会话的结果通知。
+3. 引用该通知，发送一条文字回复。
 
-### 1. 检查系统和已有安装
+你也可以打开这条通知的消息详情，在详情中发送文字回复。桥接服务根据通知定位原会话。
 
-1. 确认当前系统是原生 macOS 或 Windows，并从当前登录用户下执行。把仓库检出到长期保留的目录，后台任务和 Hook 会引用该目录。
-2. 检查现有配置、后台任务和数据目录。默认数据目录是 Mac 的 `~/.feishu-agent-bridge` 或 Windows 的 `%LOCALAPPDATA%\FeishuAgentBridge`。已有新版服务时，优先在它引用的检出目录更新代码，并复用已有配置和 SQLite。已有旧版 Mac 服务时按下文迁移。避免同时启动两个飞书接收进程。
-3. 运行 `node --version` 和 `lark-cli --version`。Node.js 要求 22.18 或更新版本。启用 Codex 时检查 `codex --version`。Windows 的 Qoder 续办使用已登录的 Qoder 桌面应用，后台任务使用系统的 Windows PowerShell。macOS 使用 Qoder CLI 模式时检查 `qoder --version` 或 `qodercli --version`。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder Windows 安装](https://docs.qoder.com/qoder/install-windows)
+OK 表情表示桥接服务已接收回复。原会话执行后的结果会回到同一条通知的消息详情。
 
-### 2. 配置飞书和桥接
+### 关闭和恢复通知订阅
 
-1. 飞书 CLI 缺失时执行 `npx @larksuite/cli@latest install`。已有机器人配置时先用 `lark-cli auth status --json --verify` 核对身份。缺少应用配置时启动 `lark-cli config init`，让用户在浏览器中确认或绑定应用。需要确认本人身份时，用 `lark-cli auth login` 发起授权，再从 `lark-cli auth status --json` 读取 `identities.user.openId`。只用该应用下真实的 `ou_...` 值作为 `owner`，凭证由飞书 CLI 在本机保存。[飞书 CLI 安装与认证](https://github.com/larksuite/cli#installation--quick-start)
-2. 核对应用已启用机器人、使用长连接订阅 `im.message.receive_v1`，并具备私聊收发权限。需要 OK 表情、图片和飞书详情续办时，同时核对表情、图片上传和消息详情读取权限。[飞书消息接口及权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)
-3. 首次独立安装时，在仓库根目录执行 `node src/cli.mjs init --owner <实际的飞书open_id>`。配置已存在时直接读取已有 `config.json`，保留 `owner`、会话数据库和已有推送设置。Mac 旧版迁移让迁移脚本从旧数据初始化。
-4. 将 `config.json` 中的 `agents` 设置为要启用的列表，值为 `codex`、`qoder` 或两者。有独立版配置时先执行 `npm run doctor`；Mac 旧版迁移生成配置后立即执行。如果发现工具位置有误，按「命令路径」修正再继续。
+1. 打开目标会话的通知详情，或引用该通知。
+2. 单独发送表中的命令。
+3. 在同一条通知的消息详情中查看确认。
 
-### 3. 自动安装后台任务和 Hook
-
-| 环境 | Agent 执行 |
+| 操作 | 飞书命令 |
 | --- | --- |
-| Mac 首次安装 | 在仓库根目录执行 `node scripts/install-macos.mjs`。使用 Qoder 时加 `--qoder-hooks`。 |
-| Mac 旧版迁移 | 确认旧服务没有运行中的飞书续办后，执行 `node scripts/install-macos.mjs --migrate`。默认目标数据目录应未初始化。脚本会带入旧消息映射和推送设置，并保留旧数据。 |
-| Windows | 在 PowerShell 中执行 `.\scripts\install-windows.ps1`。每启用一个 Agent 就附上对应的 `-InstallCodexHooks` 或 `-InstallQoderHooks`。脚本会注册当前用户登录时启动的计划任务。 |
-| 已安装后升级 | 复用现有检出路径和数据目录。更新源码后，重启已有后台任务，检查新日志。新启用 Agent 时安装其 Hook。 |
+| 关闭当前会话的结果推送 | `关闭推送` |
+| 恢复当前会话的结果推送 | `开启推送` |
 
-Windows 已安装的机器更新源码后，以同一个登录用户执行下面的命令重启后台任务。若安装时自定义了任务名称，使用实际名称。
+订阅开关只对当前会话生效。关闭推送期间，原会话仍可执行。恢复后，桥接服务发送新完成的结果。关闭期间的结果不补发。
+
+如果找不到原通知，请在机器人私聊中发送命令和会话标识。用实际会话 ID 替换尖括号中的内容。
+
+| 会话 | 恢复推送示例 |
+| --- | --- |
+| Codex | `开启推送 <UUID>` 或 `开启推送 codex://threads/<UUID>` |
+| Qoder | `开启推送 qoder:<会话ID>` |
+
+关闭推送时，将示例中的 `开启推送` 换成 `关闭推送`。会话 ID 必须能由本机桥接服务识别。
+
+### 中止当前会话的执行
+
+1. 打开目标会话的通知详情，或引用该通知。
+2. 单独发送 `停下`。
+3. 查看飞书回执，确认当前轮次是否已停止。
+
+`停下` 用于中止当前会话正在执行的一轮。已完成的修改会保留。`停止` 会按普通回复处理。
+
+| 运行方式 | 中止方法 |
+| --- | --- |
+| macOS Codex 桌面端 | 给 `Codex Feishu Stop.app` 授权后，在飞书发送 `停下`。 |
+| Windows Codex 桌面端 | 将 `codex.appServerUrl` 配置为运行原会话的本机 App Server 后，在飞书发送 `停下`。 |
+| macOS 或 Windows Qoder 桌面端 | 在原 Qoder 会话中点「停止」。 |
+| macOS Qoder CLI 模式 | 对桥接服务启动的续办，在飞书发送 `停下`。 |
+
+如果 Codex 的远程中止条件未满足，请在原 Codex 会话中点「停止」。
+
+在 macOS 上首次配置 Codex 中止时，请执行以下步骤。
+
+1. 在仓库目录运行 `sh scripts/build-macos-stop.sh`。
+2. 在数据目录中找到 `Codex Feishu Stop.app`。
+3. 在「系统设置 → 隐私与安全性 → 辅助功能」中授权该助手。
+
+### 停止或启动桥接服务
+
+停止桥接服务会暂停这台电脑上的飞书接收、续办和结果推送。配置文件和会话数据库保留在数据目录中。要中止 Agent 正在执行的任务，请参见[中止当前会话的执行](#中止当前会话的执行)。
+
+#### macOS
+
+1. 使用安装桥接服务的用户账号打开终端。
+2. 执行以下命令，设置服务名。
+
+```sh
+bridge_domain="gui/$(id -u)"
+bridge_label="local.feishu-agent-bridge"
+```
+
+如果安装时使用了 `--migrate`，将 `bridge_label` 设为 `com.yangqin.codex-feishu-bridge`。
+
+**停止服务**
+
+```sh
+launchctl bootout "$bridge_domain/$bridge_label"
+```
+
+**启动服务**
+
+```sh
+launchctl bootstrap "$bridge_domain" "$HOME/Library/LaunchAgents/${bridge_label}.plist"
+```
+
+#### Windows
+
+使用安装桥接服务的用户账号打开 PowerShell。如果安装时指定了计划任务名，请使用实际名称。
+
+**停止服务**
 
 ```powershell
 Stop-ScheduledTask -TaskName 'Feishu Agent Bridge'
+```
+
+**启动服务**
+
+```powershell
 Start-ScheduledTask -TaskName 'Feishu Agent Bridge'
 ```
 
-Mac 安装完成后，为启用的 Agent 安装 Hook。Codex 单独执行 `node scripts/install-agent-hooks.mjs codex`；两个 Agent 都启用时也可执行 `node scripts/install-agent-hooks.mjs all`。脚本保留已有 Hook，重复运行会复用相同入口。Codex 需要用户在桌面「设置 → Hooks」或 CLI 的 `/hooks` 中信任新增 Hook。等待用户授权后继续检查；授权前 Codex 可以从会话记录补收结果。Qoder 重新打开会话后，验证新 Hook 已加载。[Codex Hook 信任](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) · [Qoder Hooks](https://docs.qoder.com/cli/hooks)
+重启时，先停止服务，再启动服务。启动后，在数据目录的 `bridge.log` 中查找本次启动对应的 `Feishu listener ready`。
 
-### 4. 验收后交付
+如果桥接服务通过 `npm start` 在终端运行，请按 `Ctrl+C` 停止。
 
-1. 确认同一飞书应用只有一个接收端，后台任务正在运行，且**本次启动后**的日志出现 `Feishu listener ready`。Mac 查看数据目录中的 `bridge.log` 和 `bridge.err`，Windows 查看 `bridge.log` 和任务计划程序状态。排查时可以在关闭同一后台实例后，用 `npm start` 前台观察。
-2. 在已启用的 Agent 中发起只读测试，回读真实飞书结果。启用了两个 Agent 时各跑一个测试；请用户引用其中一条结果发一句测试回复，核对 OK 回应、原会话新增一轮及结果回到同一详情。若只完成了部分验证，分别报告推送、续办和中止的实际状态。
-3. 从飞书发 `关闭推送`、`开启推送` 可调整单个会话。验收这项功能时使用测试会话，并核对另一会话仍按原设置推送。
-4. Mac 和 Windows 同时在线时，为每台机器分别配置机器人。同一飞书应用的长连接在多个客户端之间分发消息，各电脑的 SQLite 只保存本机映射。[飞书长连接分发规则](https://open.feishu.cn/document/server-side-sdk/golang-sdk-guide/handle-callback)
+## 安装桥接
 
-## 命令路径
+### 交给本机 Agent 安装
 
-桥接识别到飞书 CLI 的标准 npm 启动器且原生二进制可执行时，直接运行其中的二进制，免去常驻的 Node.js 包装进程。找不到可用二进制时会沿用启动器。Windows 若检测到上次更新留下的 `.old` 文件，也会沿用启动器完成恢复。手动配置的命令优先。
+打开 macOS 或 Windows 上的本机 Agent。向 Agent 发送以下安装要求。
 
-需要覆盖默认查找路径时，在**数据目录**的 `config.json` 中设置 `lark.command` 或 `codex.command`。macOS 的 Qoder CLI 模式也可以设置 `qoder.command`。每个命令是数组，首项是可执行文件，后续是固定参数。Windows 的飞书和 Codex 命令使用 `.exe`，或用 `node.exe` 加 CLI 的 JavaScript 入口。自定义会话目录时，通过 `codex.home` 或 `qoder.home` 指向实际数据目录。通过 `FEISHU_BRIDGE_HOME` 或 `--state <目录>` 指定非默认桥接数据目录时，后台任务和 Hook 使用同一个目录。
+> 获取 `https://github.com/yaqiandaxia/feishu-agent-bridge.git` 的本地副本。按本 README 安装并测试桥接服务。优先使用本机已登录的 Agent 和现有飞书应用。如果需要登录、扫码或授权，请提示我完成。
 
-## 续办与中止的边界
+### 检查电脑
 
-- Codex 通过本机 `codex queue` 投递。以原桌面对话消费队列为准。
-- macOS 的 Qoder 桌面续办使用 `qoder.replyMode: "desktop"`。执行 `sh scripts/build-macos-qoder-reply.sh`，将数据目录中的 `Qoder Feishu Send.app` 加入 macOS「隐私与安全性 → 辅助功能」，再将 `qoder.desktopApp` 设为该 App 的绝对路径。桥接通过 macOS 打开已授权的 App。助手按会话 ID 选中已有的 Qoder 会话，核对输入框中的消息及发送状态后按回车。结果由原会话的 Hook 回到飞书。应用需运行，用户应先处理原会话中的草稿。
-- Windows 固定使用 Qoder 桌面续办。保持 Qoder 桌面应用打开、当前 Windows 用户已登录且屏幕解锁。同一窗口有多个任务时，桥接按会话 ID 从侧栏切到原任务，等目标会话显示并核对输入框和发送按钮后提交。如果 Qoder 在后台，桥接最多等待 20 秒，确认桌面至少 15 秒没有输入后尝试自动前置。常规前置失败时会在前台窗口和空闲状态均仍匹配的情况下再尝试一次。锁屏、桌面仍有输入或窗口无法自动激活时，飞书会收到原因。原会话 Hook 会将结果回到飞书。可在仓库根目录执行 `.\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <原会话UUID>` 做只读定位检查。
-- macOS 的 Qoder CLI 模式要求本机 CLI 可读取原会话历史且具备模型权限。桌面助手无法投递时，飞书会收到相应原因。
-- Mac 的 Codex `停下` 使用本机停止助手。旧版迁移会复制助手；新装时按需运行 `sh scripts/build-macos-stop.sh`，并请用户在系统设置的「辅助功能」中授权。Windows 的 Codex 中止需要配置 `codex.appServerUrl` 指向实际运行原会话的本机 App Server；未配置时在原桌面端结束。Qoder 在 Mac 上可中止桥接启动的续办，Windows 上请在原客户端结束。只有确认目标轮次已中止，才报告成功。
+1. 确认电脑运行 macOS 或 Windows。
+2. 使用将要运行桥接服务的本机用户账号。
+3. 将仓库保存在长期可用的目录。
+4. 检查是否已有桥接服务和数据目录。
+5. 运行 `node --version`。
+6. 运行 `lark-cli --version`。
+
+桥接服务要求 Node.js 22.18 或更新版本。后台任务和 Hook 使用仓库目录中的文件。
+
+| 系统 | 默认数据目录 |
+| --- | --- |
+| macOS | `~/.feishu-agent-bridge` |
+| Windows | `%LOCALAPPDATA%\FeishuAgentBridge` |
+
+如果使用 Codex，请运行 `codex --version`。如果在 Windows 上使用 Qoder，请登录 Qoder 桌面应用。如果在 macOS 上使用 Qoder CLI 模式，请运行 `qoder --version` 或 `qodercli --version`。
+
+安装缺少的工具。[Node.js 下载](https://nodejs.org/en/download) · [Codex 安装](https://github.com/openai/codex#quickstart) · [Qoder Windows 安装](https://docs.qoder.com/qoder/install-windows)
+
+### 配置飞书
+
+1. 如果缺少飞书 CLI，运行 `npx @larksuite/cli@latest install`。
+2. 如果已有飞书应用配置，运行 `lark-cli auth status --json --verify`。
+3. 如果缺少飞书应用配置，运行 `lark-cli config init`。
+4. 如果需要获取本人的飞书身份，使用 `lark-cli auth login --scope <权限>` 完成用户授权。指定本次需要且应用已开通的权限。
+5. 运行 `lark-cli auth status --json`，读取 `identities.user.openId`。
+
+`owner` 使用该用户在当前飞书应用中的 `ou_...` ID。飞书 CLI 将凭证保存在本机。[飞书 CLI 安装与认证](https://github.com/larksuite/cli#installation--quick-start)
+
+1. 在飞书应用中启用机器人。
+2. 使用长连接订阅 `im.message.receive_v1`。
+3. 给机器人开通私聊收发权限。
+4. 如果使用 OK 表情、图片或消息详情回复，请核对对应权限。
+
+对应权限包括添加表情回应、上传图片和读取消息详情。[飞书消息接口及权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)
+
+### 配置桥接服务
+
+1. 如果是首次安装，在仓库目录运行 `node src/cli.mjs init --owner <实际飞书open_id>`。
+2. 如果已有配置，打开数据目录中的 `config.json`。
+3. 在 `agents` 列表中填入 `codex`、`qoder` 或两者。
+4. 运行 `npm run doctor`。如果使用下文的旧版迁移，请在生成新配置后运行。
+5. 如果命令路径有误，请参见[设置命令路径](#设置命令路径)。
+
+升级时使用原配置和会话数据库。旧版 macOS 迁移会从旧数据生成新配置。
+
+### 安装后台任务和 Hook
+
+#### macOS 首次安装
+
+1. 在仓库目录运行 `node scripts/install-macos.mjs`。如果使用 Qoder，在同一条安装命令中加 `--qoder-hooks`。
+2. 如果使用 Codex，运行 `node scripts/install-agent-hooks.mjs codex`。
+3. 在 Codex 的「设置 → Hooks」或 `/hooks` 中查看新增的 Hook。
+4. 信任新增的 Hook。
+
+如果同时使用 Codex 和 Qoder，可运行 `node scripts/install-agent-hooks.mjs all` 安装两者的 Hook。安装程序会保留已有 Hook，并复用相同的入口。新增 Hook 获得信任之前，Codex 可以从会话记录读取任务结果。[Codex Hook 信任](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+
+#### 迁移旧版 macOS 桥接服务
+
+1. 确认旧桥接服务没有正在执行的飞书续办。
+2. 确认新数据目录没有配置文件或会话数据库。
+3. 在仓库目录运行 `node scripts/install-macos.mjs --migrate`。
+4. 等安装程序生成配置后，运行 `npm run doctor`。
+
+安装程序会复制旧消息映射和会话订阅设置。旧数据会保留。如果旧安装有 Codex 中止助手，安装程序也会复制该助手。
+
+#### Windows 安装
+
+1. 在仓库目录打开 PowerShell。
+2. 运行 `.\scripts\install-windows.ps1`。按实际使用的 Agent 添加表中的参数。
+
+| Agent | 安装参数 |
+| --- | --- |
+| Codex | `-InstallCodexHooks` |
+| Qoder | `-InstallQoderHooks` |
+
+安装程序创建当前用户登录时启动的计划任务。
+
+#### 升级已有安装
+
+1. 更新现有服务使用的仓库目录。
+2. 如果新增 Agent，请安装对应的 Hook。
+3. 如果安装了 Qoder Hook，请重新打开 Qoder 会话。
+4. 使用同一个本机用户账号重启桥接服务。参见[停止或启动桥接服务](#停止或启动桥接服务)。
+5. 按[验证桥接](#验证桥接)检查结果。
+
+### 验证桥接
+
+1. 确认每个飞书应用只使用一个桥接接收端。
+2. 确认 `bridge.log` 出现本次启动对应的 `Feishu listener ready`。
+3. 在每个已启用的 Agent 中执行一条只读任务。
+4. 确认每条结果均到达飞书。
+5. 在飞书引用其中一条结果，发送一条只读测试指令。
+6. 确认回复收到 OK 表情。
+7. 确认原会话新增一轮。
+8. 确认结果回到原通知的消息详情。
+9. 在一个测试会话中验证 `关闭推送` 和 `开启推送`。
+10. 确认另一会话继续按自己的订阅设置推送。
+
+macOS 的数据目录还包含 `bridge.err`。Windows 的任务计划程序显示后台任务状态。如果使用 `npm start` 排查问题，请先停止同一后台实例。
+
+如果 macOS 和 Windows 同时在线，请给每台电脑配置各自的机器人。飞书会将事件发送给其中一个连接端。每台电脑的 SQLite 数据库只保存本机的会话映射。[飞书长连接分发规则](https://open.feishu.cn/document/server-side-sdk/golang-sdk-guide/handle-callback)
+
+## 设置命令路径
+
+如果标准 npm 安装包含可用的飞书 CLI 原生二进制，桥接服务直接运行该程序。这样可以少运行一个 Node.js 进程。如果原生程序不可用，桥接服务使用 npm 启动器。Windows 更新后有 `.old` 文件时，桥接服务使用启动器完成恢复。
+
+如果需要改变命令路径，请打开数据目录的 `config.json`。设置表中对应的字段。
+
+| 工具 | 配置字段 |
+| --- | --- |
+| 飞书 CLI | `lark.command` |
+| Codex | `codex.command` |
+| macOS Qoder CLI | `qoder.command` |
+
+命令数组的第一项是可执行文件。固定参数放在可执行文件后。Windows 的飞书和 Codex 命令使用 `.exe`，或使用 `node.exe` 加 JavaScript 入口。
+
+如果需要改变会话数据目录，请设置 `codex.home` 或 `qoder.home`。如果需要改变桥接数据目录，请设置 `FEISHU_BRIDGE_HOME`，或使用 `--state <目录>`。后台任务和 Hook 必须使用同一个桥接数据目录。
+
+## 桌面续办条件
+
+### Codex
+
+桥接服务使用本机 `codex queue` 将回复投递到原 Codex 桌面会话。测试时，请查看原会话是否实际开始了新一轮。
+
+### macOS Qoder 桌面端
+
+1. 将 `qoder.replyMode` 设为 `desktop`。
+2. 在仓库目录运行 `sh scripts/build-macos-qoder-reply.sh`。
+3. 在数据目录中找到 `Qoder Feishu Send.app`。
+4. 在「系统设置 → 隐私与安全性 → 辅助功能」中授权该助手。
+5. 将 `qoder.desktopApp` 设为该助手的绝对路径。
+6. 保持 Qoder 桌面应用运行。
+
+助手按会话 ID 定位原会话。助手核对输入框和发送状态后提交回复。原会话的 Hook 将结果发送到飞书。如果原会话已有草稿，请先在 Qoder 处理草稿。
+
+### Windows Qoder 桌面端
+
+1. 使用运行桥接服务的用户账号登录 Windows。
+2. 保持 Qoder 桌面应用运行。
+3. 保持 Windows 屏幕解锁。
+
+Windows 使用 Qoder 桌面端续办。一个窗口有多个会话时，助手按会话 ID 从侧栏切到原会话。助手确认原会话已显示后才发送。
+
+如果 Qoder 在后台，桥接最多等待 20 秒。桌面连续 15 秒无输入后，桥接尝试自动前置原窗口。常规前置失败时，桥接重新核对前台窗口和空闲状态。两项都匹配时，桥接再尝试一次。无法投递时，飞书会收到原因。
+
+如果只需要确认目标会话是否可定位，请在仓库目录运行下列命令。先把 `<会话UUID>` 替换为原会话的 UUID。
+
+```powershell
+.\platform\windows\qoder-reply.ps1 -Action Verify -SessionId <会话UUID>
+```
+
+### macOS Qoder CLI 模式
+
+Qoder CLI 必须能读取原会话历史。Qoder 账号必须有权使用所选模型。如果助手无法投递，飞书会收到原因。
 
 ## 新增 Agent
 
-在 `src/hook-inbox.mjs` 注册 Hook 事件转换。公共入口 `node src/hook.mjs <agent> [数据目录]` 从标准输入读取 JSON，将标准化后的事件写入本地队列。适配器加入 `src/adapters/` 并在 `index.mjs` 注册，新会话使用 `agent:<原会话ID>` 命名空间。实现 `onHook(event)` 消费事件、`onReply` 续办，并用稳定的轮次 ID 去重；调用 `publish` 交给公共飞书发送层。运行 `npm test` 验证多 Agent 路由、去重和静默。
+1. 在 `src/hook-inbox.mjs` 中注册 Hook 事件转换。
+2. 将适配器放入 `src/adapters/`。
+3. 在 `src/adapters/index.mjs` 中注册适配器。
+4. 为新会话使用 `agent:<会话ID>` 格式。
+5. 实现 `onHook(event)` 以处理 Hook 事件。
+6. 实现 `onReply` 以继续原会话。
+7. 使用稳定的轮次 ID 对结果去重。
+8. 使用 `publish` 发布结果。
+9. 运行 `npm test`。
+
+公共 Hook 命令是 `node src/hook.mjs <agent> [数据目录]`。命令从标准输入读取 JSON。命令将转换后的事件写入本地队列。测试覆盖路由、去重和会话订阅设置。
+
+## 编写依据
+
+ASD-STE100 定义受控英语。本文将 Issue 9 的程序写作和术语一致性原则用于中文说明。[官方标准](https://www.asd-ste100.org/STE_downloads.html)
