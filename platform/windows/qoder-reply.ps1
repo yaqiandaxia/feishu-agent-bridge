@@ -1,11 +1,22 @@
 ﻿param(
-  [ValidateSet('Verify', 'Submit')]
+  [ValidateSet('Verify', 'Submit', 'Diagnose')]
   [string]$Action = 'Verify',
-  [Guid]$SessionId
+  [Guid]$SessionId,
+  [string]$ProjectHint
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:HelperTraceLive = $false
+
+function Write-HelperTrace([string]$Text) {
+  # Unit tests dot-source this file; only a real helper run may touch the shared log.
+  if (-not $script:HelperTraceLive) { return }
+  try {
+    $path = Join-Path $env:LOCALAPPDATA 'FeishuAgentBridge\helper-trace.log'
+    Add-Content -Path $path -Value ([DateTime]::UtcNow.ToString('o') + ' ' + $Text) -Encoding UTF8
+  } catch {}
+}
 
 function Get-RouteSessionId([string]$Address) {
   $uri = $null
@@ -43,10 +54,10 @@ function Get-SessionPage($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
   return $null
 }
 
-function Find-TaskLinks($Window, [Guid]$Id) {
+function Find-TaskLinks($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
   # Use only existing links labelled as Qoder tasks, then check the document's exact route after navigation.
   Find-Controls $Window ([Windows.Automation.ControlType]::Hyperlink) | Where-Object {
-    !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and
+    ($IncludeOffscreen -or !$_.Current.IsOffscreen) -and $_.Current.IsEnabled -and
     $_.Current.Name -match '^(?:任务|任務|Task).+nav\.chat$' -and
     (Get-RouteSessionId (Get-ControlValue $_)) -eq $Id
   }
@@ -62,9 +73,36 @@ function Find-SessionTargets($Windows, [Guid]$Id) {
     Find-TaskLinks $window $Id | ForEach-Object { @{ Window = $window; Link = $_ } }
   })
   if ($links.Count -gt 0) { return $links }
+  # The task list is virtualized, so an older task can sit in the tree scrolled out of view.
+  $scrolled = @(foreach ($window in $Windows) {
+    Find-TaskLinks $window $Id -IncludeOffscreen | ForEach-Object { @{ Window = $window; Link = $_ } }
+  })
+  if ($scrolled.Count -gt 0) { return $scrolled }
   # A minimized window may expose its current page before it is restored.
   $Windows | Where-Object { $null -ne (Get-SessionPage $_ $Id -IncludeOffscreen) } |
     ForEach-Object { @{ Window = $_; Link = $null } }
+}
+
+function Select-SessionTarget($Targets, [string]$ProjectHint) {
+  # Every window paints its own copy of the shared task list, so one session legitimately matches
+  # many windows. That is duplication, not ambiguity: choose the window that costs the user least.
+  if ($Targets.Count -eq 1) { return $Targets[0] }
+  $name = [IO.Path]::GetFileName(($ProjectHint -replace '[\\/]+$', ''))
+  if ($name) {
+    $titles = @($Targets | ForEach-Object { [string]$_.Window.Current.Name })
+    $exact = @(0..($Targets.Count - 1) | Where-Object { $titles[$_] -eq $name })
+    $matched = @(0..($Targets.Count - 1) | Where-Object { $titles[$_] -like ('*' + $name + '*') })
+    if ($exact.Count -gt 0) { $Targets = @($exact | ForEach-Object { $Targets[$_] }) }
+    elseif ($matched.Count -gt 0) { $Targets = @($matched | ForEach-Object { $Targets[$_] }) }
+  }
+  $native = 'QoderReplyNative' -as [type]
+  if ($native) {
+    $foreground = $native::RootWindow($native::GetForegroundWindow())
+    $background = @($Targets | Where-Object {
+      [IntPtr]$_.Window.Current.NativeWindowHandle -ne $foreground })
+    if ($background.Count -gt 0) { $Targets = $background }
+  }
+  @($Targets | Sort-Object { $_.Window.Current.NativeWindowHandle })[0]
 }
 
 function Get-TaskEditor($Page, [switch]$IncludeDisabled) {
@@ -170,19 +208,24 @@ function Get-EditableValuePattern($Editor) {
 function Open-SessionPage($Target, [Guid]$Id) {
   $page = Get-SessionPage $Target.Window $Id
   if ($null -ne $page) { return $page }
-  if ($Target.Link) {
+  if (!$Target.Link) { return $null }
+  $deadline = [DateTime]::UtcNow.AddSeconds(6)
+  $attempt = 0
+  while ($attempt -lt 2 -and [DateTime]::UtcNow -lt $deadline) {
+    $attempt++
+    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id) { return $null }
+    # InvokePattern is offered by these links but does not always navigate, so retry it while polling.
     $invoke = Get-InvokePattern $Target.Link
-    if ((Get-RouteSessionId (Get-ControlValue $Target.Link)) -ne $Id -or $null -eq $invoke) {
-      return $null
+    if ($null -ne $invoke) { try { $invoke.Invoke() } catch {} }
+    $pause = [DateTime]::UtcNow.AddSeconds(1.5)
+    while ([DateTime]::UtcNow -lt $pause -and [DateTime]::UtcNow -lt $deadline) {
+      # Each probe walks the whole subtree, so poll gently to keep the deadline meaningful.
+      Start-Sleep -Milliseconds 220
+      $page = Get-SessionPage $Target.Window $Id
+      if ($null -ne $page) { return $page }
     }
-    try { $invoke.Invoke() } catch { return $null }
   }
-  $deadline = [DateTime]::UtcNow.AddSeconds(3)
-  while ($null -eq $page -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 70
-    $page = Get-SessionPage $Target.Window $Id
-  }
-  return $page
+  return Get-SessionPage $Target.Window $Id
 }
 
 function Confirm-DesktopSubmission($Window, [Guid]$Id) {
@@ -232,6 +275,17 @@ function Submit-ThroughControls($Window, [Guid]$Id, [string]$Prompt) {
   return 'draft_unconfirmed'
 }
 
+function Wait-Composer($Page, [int]$Probes) {
+  # A freshly mounted conversation page renders its composer a frame or two later, so a single
+  # lookup is not evidence that the page has none.
+  for ($probe = 0; $probe -lt $Probes; $probe++) {
+    $composer = Get-Composer $Page
+    if ($null -ne $composer) { return $composer }
+    if ($probe + 1 -lt $Probes) { Start-Sleep -Milliseconds 220 }
+  }
+  return $null
+}
+
 function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
   $Window = $Target.Window
   $Handle = [QoderReplyNative]::RootWindow([IntPtr]$Window.Current.NativeWindowHandle)
@@ -252,7 +306,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
     }
     $page = Open-SessionPage $Target $Id
     if ($null -eq $page) { return 'session_unavailable' }
-    $composer = Get-Composer $page
+    $composer = Wait-Composer $page 12
     if ($null -eq $composer) { return 'composer_unavailable' }
     $initial = Get-ControlValue $composer.Editor -Editor
     if ($null -eq $initial) { return 'composer_unavailable' }
@@ -272,7 +326,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
     $heldForeground = $true
     $page = Get-SessionPage $Window $Id
     if ($null -eq $page) { return 'session_unavailable' }
-    $composer = Get-Composer $page
+    $composer = Wait-Composer $page 12
     if ($null -eq $composer) { return 'composer_unavailable' }
     $initial = Get-ControlValue $composer.Editor -Editor
     if ($null -eq $initial) { return 'composer_unavailable' }
@@ -338,6 +392,7 @@ function Submit-ExistingSession($Target, [Guid]$Id, [string]$Prompt) {
 
 # Load Windows UI APIs only for the executable entry point.
 if ($MyInvocation.InvocationName -eq '.') { return }
+$script:HelperTraceLive = $true
 
 $nativeSource = @'
 using System;
@@ -452,6 +507,20 @@ public static class QoderReplyNative
         SetForegroundWindow(previous);
     }
 
+    public static string InputDesktopName()
+    {
+        IntPtr desktop = OpenInputDesktop(0, false, 1);
+        if (desktop == IntPtr.Zero) return "<unavailable>";
+        try {
+            var name = new StringBuilder(64);
+            uint needed;
+            if (!GetUserObjectInformation(desktop, 2, name, (uint)(name.Capacity * sizeof(char)), out needed))
+                return "<unreadable>";
+            return name.Length == 0 ? "<empty>" : name.ToString();
+        } finally { CloseDesktop(desktop); }
+    }
+
+
     public static bool SendShortcut(IntPtr window, bool paste)
     {
         if (!IsForeground(window) || !IsInteractiveDesktop()) return false;
@@ -471,6 +540,10 @@ try {
   Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
   Add-Type -TypeDefinition $nativeSource
   if (![Environment]::UserInteractive -or ![QoderReplyNative]::IsInteractiveDesktop()) {
+    # Locked screens land here; the desktop name is the evidence that separates a lock from a
+    # lookup failure instead of guessing from the timing.
+    Write-HelperTrace ('blocked user_interactive=' + [Environment]::UserInteractive +
+      ' input_desktop=' + [QoderReplyNative]::InputDesktopName())
     'interactive_desktop_unavailable'; exit 0
   }
 
@@ -483,18 +556,43 @@ try {
   $windows = @($root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
     Where-Object { $_.Current.ProcessId -in $processIds -and $_.Current.NativeWindowHandle -ne 0 })
   $targets = @(Find-SessionTargets $windows $SessionId)
-  if ($targets.Count -ne 1) { 'session_unavailable'; exit 0 }
+  if ($targets.Count -eq 0) {
+    # Tells a locked screen apart from a task the virtualized list never rendered.
+    Write-HelperTrace ('no-targets windows=' + $windows.Count + ' hint=' + $ProjectHint +
+      ' input_desktop=' + [QoderReplyNative]::InputDesktopName())
+    'session_unavailable'; exit 0
+  }
+  $target = Select-SessionTarget $targets $ProjectHint
+  if ($Action -eq 'Diagnose') {
+    $pages = @(Find-Controls $target.Window ([Windows.Automation.ControlType]::Document) |
+      Where-Object { (Get-RouteSessionId (Get-ControlValue $_)) -eq $SessionId })
+    $page = Get-SessionPage $target.Window $SessionId
+    [ordered]@{
+      windows        = $windows.Count
+      targets        = $targets.Count
+      target_kind    = $(if ($target.Link) { 'link' } else { 'doc' })
+      link_offscreen = $(if ($target.Link) { [bool]$target.Link.Current.IsOffscreen } else { $null })
+      link_invokable = $(if ($target.Link) { [bool](Get-InvokePattern $target.Link) } else { $null })
+      page_docs      = $pages.Count
+      page_visible   = [bool]$page
+      composer       = $(if ($page) { [bool](Get-Composer $page) } else { $null })
+      input_desktop  = [QoderReplyNative]::InputDesktopName()
+    } | ConvertTo-Json -Compress
+    exit 0
+  }
   if ($Action -eq 'Verify') {
-    if ($targets[0].Link) { 'session_link_available' } else { 'ready' }
+    if ($target.Link) { 'session_link_available' } else { 'ready' }
     exit 0
   }
 
   [Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)
+  Write-HelperTrace ('submit windows=' + $windows.Count + ' targets=' + $targets.Count +
+    ' hint=' + $ProjectHint)
   $prompt = [Console]::In.ReadToEnd()
   if ([String]::IsNullOrWhiteSpace($prompt) -or [Text.Encoding]::UTF8.GetByteCount($prompt) -gt 131072) {
     'invalid_request'; exit 0
   }
-  Submit-ExistingSession $targets[0] $SessionId $prompt
+  Submit-ExistingSession $target $SessionId $prompt
 } catch {
   [Console]::Error.WriteLine($_.Exception.GetType().Name)
   'send_unconfirmed'

@@ -62,14 +62,14 @@ $other = [Guid]'e7189b2e-7529-4b65-98d5-bcb7c940dde1'
 function New-TaskLink([Guid]$Id) {
   [PSCustomObject]@{ Id = $Id; Address = 'qoder-app://renderer/index.html#/chat/' + $Id }
 }
-$routes = @{ Active = $other; Cached = @($other, $session)
+$routes = @{ Active = $other; Cached = @($other, $session); Stub = $false
   Links = @((New-TaskLink $other), (New-TaskLink $session)); Clicks = @() }
 function Get-SessionPage($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
   if ($Id -eq $routes.Active) { return 'visible:' + $Id }
   if ($IncludeOffscreen -and $Id -in $routes.Cached) { return 'cached:' + $Id }
   return $null
 }
-function Find-TaskLinks($Window, [Guid]$Id) {
+function Find-TaskLinks($Window, [Guid]$Id, [switch]$IncludeOffscreen) {
   $routes.Links | Where-Object { $_.Id -eq $Id }
 }
 function Get-ControlValue($Element, [switch]$Editor) { return $Element.Address }
@@ -77,7 +77,7 @@ function Get-InvokePattern($Link) {
   $pattern = [PSCustomObject]@{ Link = $Link }
   $pattern | Add-Member -MemberType ScriptMethod -Name Invoke -Value {
     $routes.Clicks += $this.Link.Id
-    $routes.Active = $this.Link.Id
+    if (-not $routes.Stub) { $routes.Active = $this.Link.Id }
   }
   return $pattern
 }
@@ -100,8 +100,53 @@ if ($null -ne (Open-SessionPage $staleTarget $session) -or $routes.Clicks.Count 
 }
 $routes.Links += New-TaskLink $session
 $duplicates = @(Find-SessionTargets 'shared-window' $session)
-if ($duplicates.Count -ne 2) { throw 'Duplicate target links must remain ambiguous' }
-'Windows same-window routing scenarios passed: 4'
+if ($duplicates.Count -ne 2) { throw 'Duplicate target links must stay collectable, not ambiguous' }
+# A link that never brings up the conversation must be retried, then abandoned.
+$routes.Active = $other
+$routes.Stub = $true
+$routes.Clicks = @()
+$lost = @(Find-SessionTargets 'shared-window' $session)
+if ($null -ne (Open-SessionPage $lost[0] $session) -or $routes.Clicks.Count -ne 2) {
+  throw ('A stuck link must be invoked twice then give up, clicks=' + $routes.Clicks.Count)
+}
+$routes.Stub = $false
+'Windows same-window routing scenarios passed: 5'
+
+function New-Window([string]$Title, [int]$Handle) {
+  [PSCustomObject]@{ Current = [PSCustomObject]@{ Name = $Title; NativeWindowHandle = $Handle } }
+}
+$rival = @(
+  @{ Window = (New-Window 'price-center-report' 200); Link = 'link-200' },
+  @{ Window = (New-Window 'price-center2' 300); Link = 'link-300' }
+)
+if ((Select-SessionTarget $rival 'D:\java-code\price-center2').Link -ne 'link-300') {
+  throw 'The window of the session project should be preferred'
+}
+if ((Select-SessionTarget $rival '').Link -ne 'link-200') {
+  throw 'Without a project hint the lowest window handle should win'
+}
+if ($null -eq (Select-SessionTarget $rival 'D:\java-code\other-project').Link) {
+  throw 'An unmatched hint must still deliver to one of the candidates'
+}
+'Windows multi-window routing scenarios passed: 3'
+
+# The composer of a freshly mounted page appears one or two probes later.
+$routes.Active = $session
+$script:lateReads = 0
+function Get-Composer($Page) {
+  $script:lateReads++
+  if ($script:lateReads -lt 3) { return $null }
+  @{ Editor = 'editor'; Send = @{ Current = @{ IsEnabled = $true } } }
+}
+$waited = Wait-Composer 'page' 12
+if ($null -eq $waited -or $script:lateReads -lt 3) {
+  throw ('A composer that mounts late must be waited for, reads=' + $script:lateReads)
+}
+function Get-Composer($Page) { return $null }
+if ($null -ne (Wait-Composer 'page' 12)) {
+  throw 'An absent composer must give up instead of hanging'
+}
+'Windows composer wait scenarios passed: 2'
 
 Add-Type -TypeDefinition @'
 using System;

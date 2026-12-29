@@ -127,14 +127,15 @@ function windowsQoderDesktop(env) {
   if (!existsSync(powershell) || !existsSync(windowsQoderHelper)) return null
   let busy = false
   return {
-    async submit(sessionId, prompt) {
+    async submit(sessionId, prompt, projectHint) {
       if (busy) return 'desktop_busy'
       busy = true
       try {
         return await new Promise((resolve, reject) => {
           // Windows may default to Restricted, which blocks -File scripts.
           const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
-            '-File', windowsQoderHelper, '-Action', 'Submit', '-SessionId', sessionId]
+            '-File', windowsQoderHelper, '-Action', 'Submit', '-SessionId', sessionId,
+            '-ProjectHint', projectHint || '']
           const child = execFile(powershell, args, { windowsHide: true, shell: false, timeout: 45000, maxBuffer: 4096 },
             (error, stdout) => error ? reject(error) : resolve(stdout.trim()))
           child.stdin?.on('error', () => {})
@@ -158,8 +159,8 @@ export function createRuntime(config, state, options = {}) {
     searchPath(windows ? ['codex.exe'] : ['codex'], env) || (windows ? 'codex.exe' : 'codex')]
   const qoderNames = windows ? ['qodercli.exe', 'qoder.exe'] : ['qodercli', 'qoder']
   const installedQoder = join(home, '.local', 'bin', qoderNames[0])
-  const desktopMode = qoderUsesDesktop(config, platform)
-  const qoder = desktopMode ? null : command(config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
+  // Resolved even in desktop mode: the locked-screen fallback needs a headless CLI to resume.
+  const qoder = command(config.qoder?.command || [existsSync(installedQoder) ? installedQoder :
     searchPath(qoderNames, env) || (windows ? 'qodercli.exe' : 'qoder')], platform)
   const desktopApp = config.qoder?.desktopApp
   const qoderDesktop = windows ? windowsQoderDesktop(env) :

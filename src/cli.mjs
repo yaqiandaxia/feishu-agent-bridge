@@ -90,8 +90,10 @@ async function main() {
   }
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
-      bridge.stop()
-      singleton.close()
+      void bridge.stop().finally(() => {
+        singleton.close()
+        process.exit(0)
+      })
     })
   }
 }

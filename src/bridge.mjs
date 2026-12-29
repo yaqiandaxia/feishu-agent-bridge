@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createImageRenderer } from './images.mjs'
@@ -42,8 +43,8 @@ export function createBridge({ config, runtime, store, factories, log = console.
     const preference = pushPreference(threadId)
     const suppressed = preference?.muted || (preference && timestamp <= preference.suppress_through) ||
       one('SELECT 1 FROM desktop_push_commands WHERE turn_id = ?', turnId)
-    sql(`INSERT OR IGNORE INTO notifications (turn_id, thread_id, cwd, result, reply_to, suppressed)
-      VALUES (?, ?, ?, ?, ?, ?)`, turnId, threadId, cwd, text, parent ?? null, suppressed ? 1 : 0)
+    sql(`INSERT OR IGNORE INTO notifications (turn_id, thread_id, cwd, result, reply_to, suppressed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, turnId, threadId, cwd, text, parent ?? null, suppressed ? 1 : 0, Date.now())
   }
   function isOwnerTextReply(event, owner) {
     return event.sender_id === owner && event.sender_type === 'user' &&
@@ -176,8 +177,8 @@ export function createBridge({ config, runtime, store, factories, log = console.
         notice.turn_id, index, data.message_id, data.chat_id)
     }
     const first = one('SELECT * FROM notification_parts WHERE turn_id = ? AND part = 0', notice.turn_id)
-    sql('UPDATE notifications SET message_id = ?, chat_id = ? WHERE turn_id = ?',
-      first.message_id, first.chat_id, notice.turn_id)
+    sql('UPDATE notifications SET message_id = ?, chat_id = ?, sent_at = ? WHERE turn_id = ?',
+      first.message_id, first.chat_id, Date.now(), notice.turn_id)
     return true
   }
 
@@ -212,6 +213,7 @@ export function createBridge({ config, runtime, store, factories, log = console.
       for (const adapter of adapters) {
         adapter.poll?.()
         drainHooks(adapter)
+        await adapter.drainQueue?.()
       }
       if (!listenerReady) return
       const waiting = all(`SELECT * FROM notifications WHERE message_id IS NULL AND suppressed = 0 AND retry_at <= ?
@@ -269,8 +271,9 @@ export function createBridge({ config, runtime, store, factories, log = console.
     const target = command?.threadId ? findLocalThread(command.threadId) : await replyTarget(event, findTarget)
     if (!target && !command) return
 
-    const changed = sql(`INSERT OR IGNORE INTO replies (message_id, thread_id, status, chat_id)
-      VALUES (?, ?, ?, ?)`, event.message_id, target?.thread_id ?? '', 'received', event.chat_id).changes
+    const changed = sql(`INSERT OR IGNORE INTO replies (message_id, thread_id, status, chat_id, received_at, content)
+      VALUES (?, ?, ?, ?, ?, ?)`, event.message_id, target?.thread_id ?? '', 'received', event.chat_id,
+      Date.now(), event.content).changes
     if (!changed) return
     void acknowledgeReply(event.message_id)
     const update = (status) => sql('UPDATE replies SET status = ? WHERE message_id = ?', status, event.message_id)
@@ -310,24 +313,51 @@ export function createBridge({ config, runtime, store, factories, log = console.
     })
   }
 
+  async function reconcileAll() {
+    for (const adapter of adapters) await adapter.reconcileAll?.()
+  }
+
   function start() {
     if (timer) throw new Error('Bridge already started')
     if (!config.owner?.startsWith('ou_')) throw new Error('Missing Feishu recipient')
     stopping = false
     const poll = () => void tick().catch((error) => log(`poll failed (${error.code ?? error.name})`))
-    poll()
-    listen()
-    timer = setInterval(poll, 2500)
+    const boot = async () => {
+      for (const adapter of adapters) {
+        try {
+          await adapter.reconcileAll?.()
+        } catch (error) {
+          log(`reconcile failed (${error.code ?? error.name})`)
+        }
+      }
+      poll()
+      listen()
+      timer = setInterval(poll, 2500)
+    }
+    void boot().catch((error) => log(`start failed (${error.code ?? error.name})`))
   }
 
-  function stop() {
+  // Stop-ScheduledTask 不会杀 lark-cli 子进程树，用 taskkill 强制整树退出。
+  function killTree(child) {
+    if (!child || child.exitCode !== null || child.pid == null) return Promise.resolve()
+    if (process.platform === 'win32') {
+      return new Promise((resolve) => {
+        execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { timeout: 5000, windowsHide: true }, () => resolve())
+      })
+    }
+    child.kill('SIGTERM')
+    return Promise.resolve()
+  }
+
+  async function stop() {
     stopping = true
     clearInterval(timer)
     clearTimeout(retry)
     timer = null
     listener?.stdin?.end()
-    listener?.kill('SIGTERM')
+    await killTree(listener)
+    for (const adapter of adapters) await adapter.shutdown?.()
   }
 
-  return { start, stop, onReply, tick, publish, sendResult }
+  return { start, stop, onReply, tick, publish, sendResult, reconcileAll }
 }

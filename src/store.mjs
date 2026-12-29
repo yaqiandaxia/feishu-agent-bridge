@@ -28,9 +28,15 @@ export function openStore(path) {
   const sql = (query, ...args) => db.prepare(query).run(...args)
   const one = (query, ...args) => db.prepare(query).get(...args)
   const all = (query, ...args) => db.prepare(query).all(...args)
-  for (const [table, column] of [['replies', 'chat_id'], ['replies', 'turn_id'], ['notifications', 'reply_to'], ['notifications', 'rendered_result']]) {
+  for (const [table, column, type = 'TEXT'] of [
+    ['replies', 'chat_id'], ['replies', 'turn_id'],
+    ['notifications', 'reply_to'], ['notifications', 'rendered_result'],
+    ['replies', 'received_at', 'INTEGER'], ['replies', 'started_at', 'INTEGER'], ['replies', 'finished_at', 'INTEGER'],
+    ['replies', 'prompt_hash'], ['replies', 'content'], ['replies', 'channel'],
+    ['notifications', 'created_at', 'INTEGER'], ['notifications', 'sent_at', 'INTEGER'],
+  ]) {
     if (!all('PRAGMA table_info(' + table + ')').some((item) => item.name === column)) {
-      db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT')
+      db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + type)
     }
   }
   if (!all('PRAGMA table_info(notifications)').some((item) => item.name === 'suppressed')) {
